@@ -17,6 +17,8 @@ DIRS6 = ["down", "up", "north", "south", "east", "west"]
 
 terrain = {}        # key -> texture path
 flipbooks = []
+HARDNESS = {}       # block -> Java destroy time (scripts: hammers, the wand's Replace)
+FULL_CUBE = set()   # blocks whose collision fills the square (scripts: tied loads, the wand's Replace)
 warnings = []
 alpha_cache = {}
 
@@ -129,7 +131,9 @@ class StateMap:
         if all(v.isdigit() for v in vals):
             nums = sorted(int(v) for v in vals)
             full = list(range(nums[0], nums[-1] + 1))
-            return full if len(full) <= 16 else nums[:16]
+            out = full if len(full) <= 16 else nums[:16]
+            first = behaviors.STATE_DEFAULTS.get((self.bid, k))   # Java's default first: Bedrock's default
+            return [first] + [n for n in out if n != first] if first in out else out
         return list(vals)
 
     def test(self, k, v):
@@ -427,11 +431,103 @@ def box_permutations(sm, parts, default_bb, collides):
         out.append({"condition": cond, "components": pc})
     return out
 
+def daemon_door(comps, perms):
+    """Dock-a-Daemon Door: Java draws it with a renderer (DaemonDoorRenderer) from a 64 px sheet; the same boxes here for
+    a door whose front is north (Java z < 0: the leaf hangs 2 px in front of the wall). Bedrock draws no more than 7 px
+    past the block: the leaf shows only while shut, the rail only over the doorway. Hinge left (a return door's)."""
+    def q(u, v, w, h, flip=False):   # 64 px sheet -> 16 units
+        return [(u + w) / 4, v / 4, u / 4, (v + h) / 4] if flip else [u / 4, v / 4, (u + w) / 4, (v + h) / 4]
+    def el(f, t, faces):
+        return {"from": f, "to": t, "faces": {k: {"uv": v, "texture": "#d"} for k, v in faces.items()}}
+    end = q(50, 32, 1, 1)
+    def zinc(y0, y1, v, cap):
+        bar = {"north": q(48, v, 1, y1 - y0), "south": q(48, v, 1, y1 - y0), "east": q(49, v, 1, y1 - y0), "west": q(49, v, 1, y1 - y0), cap: end}
+        return el([1.5, y0, -4], [2.5, y1, -3], bar)
+    post = lambda y: el([1.5, y, -3], [2.5, y + 1, -2], {k: end for k in ("north", "south", "east", "west", "up", "down")})
+    leaf = lambda y0, v, cap, capuv: el([0, y0, -2], [16, 16, 0], {"north": q(0, v, 16, 16, True), "south": q(16, v, 16, 16),
+                                                                 "east": q(32, v, 2, 16), "west": q(32, v, 2, 16), cap: capuv})
+    lower = [leaf(0.125, 16, "down", q(34, 2, 16, 2)), zinc(10, 16, 38, "down"), post(10.5)]
+    upper = [leaf(0, 0, "up", q(34, 0, 16, 2)), zinc(0, 6, 32, "up"), post(4.5)]
+    rail = [el([0, 15, -3], [16, 18, 0], {"north": q(0, 32, 16, 3, True), "south": q(0, 32, 16, 3), "up": q(0, 35, 16, 3, True),
+                                          "down": q(0, 35, 16, 3, True), "east": q(32, 32, 3, 3), "west": q(32, 32, 3, 3)})]
+    model = {"textures": {"d": "nookworks:entity/daemon_door"}}
+    mats = {}
+    mat_of = lambda tex: mats.setdefault(tex, "t0")
+    bones = [{"name": "root", "pivot": [0, 0, 0]}]
+    for name, els in (("shut_lower", lower), ("shut_upper", upper), ("rail", rail)):
+        bones.append({"name": name, "parent": "root", "pivot": [0, 8, 0], "cubes": [clip_cube(M.cube(e, model, mat_of), "daemon_door") for e in els]})
+    geo = {"format_version": "1.21.0", "minecraft:geometry": [{
+        "description": {"identifier": "geometry.nookworks.daemon_door", "texture_width": 16, "texture_height": 16,
+                        "visible_bounds_width": 3, "visible_bounds_height": 3, "visible_bounds_offset": [0, 0.75, 0]},
+        "bones": bones}]}
+    shut = "!q.block_state('nookworks:open')"
+    comps["minecraft:geometry"] = {"identifier": "geometry.nookworks.daemon_door", "bone_visibility": {
+        "shut_lower": f"q.block_state('nookworks:half') == 'lower' && {shut}", "shut_upper": f"q.block_state('nookworks:half') == 'upper' && {shut}",
+        "rail": "q.block_state('nookworks:half') == 'upper'"}}
+    rm = render_method({alpha_kind("nookworks:entity/daemon_door")})
+    mi = {"texture": tex_key("nookworks:entity/daemon_door"), "render_method": rm}
+    comps["minecraft:material_instances"] = {"t0": mi, "*": dict(mi)}
+    # shut: the leaf, kept inside the block (Bedrock boxes cannot leave it); open: nothing to walk into, a thin face to
+    # click on to shut it (Java: the rail's foot, or the wall beside)
+    comps["minecraft:collision_box"] = comps["minecraft:selection_box"] = box_json([0, 0, 0], [16, 16, 2])
+    perms.append({"condition": "q.block_state('nookworks:open') && q.block_state('nookworks:half') == 'lower'",
+                  "components": {"minecraft:collision_box": False, "minecraft:selection_box": box_json([0, 0, 0], [16, 16, 1])}})
+    perms.append({"condition": "q.block_state('nookworks:open') && q.block_state('nookworks:half') == 'upper'",
+                  "components": {"minecraft:collision_box": False, "minecraft:selection_box": box_json([0, 15, 0], [16, 16, 3])}})
+    for f, rot in (("west", 90), ("south", 180), ("east", 270)):
+        perms.append({"condition": f"q.block_state('minecraft:cardinal_direction') == '{f}'",
+                      "components": {"minecraft:transformation": {"rotation": [0, rot, 0]}}})
+    return geo
+
+# Bedrock's creative menu (no tabs of our own: Java's four become Bedrock's categories): the Dawnwood set beside
+# vanilla's woods (logs, leaves and saplings in Nature), the rest of the blocks in Construction
+_WOOD_GROUPS = [("_planks", "planks"), ("_stairs", "stairs"), ("_slab", "slab"), ("_fence_gate", "fenceGate"),
+                ("_fence", "fence"), ("_trapdoor", "trapdoor"), ("_door", "door"), ("_button", "buttons"),
+                ("_pressure_plate", "pressurePlate"), ("_hanging_sign", "hanging_sign"), ("_sign", "sign"),
+                ("_log", "log"), ("_wood", "wood"), ("_leaves", "leaves"), ("_sapling", "sapling")]
+_NATURE = {"log", "wood", "leaves", "sapling"}
+
+def menu_category(bid):
+    if bid.startswith(("dawnwood_", "stripped_dawnwood_")):
+        g = next((g for suf, g in _WOOD_GROUPS if bid.endswith(suf)), None)
+        if g:
+            return {"category": "nature" if g in _NATURE else "construction", "group": f"minecraft:itemGroup.name.{g}"}
+    if bid.startswith("unlit_") and bid.endswith("lantern"):
+        return {"category": "construction", "group": "minecraft:itemGroup.name.lanterns"}
+    return {"category": "construction"}
+
+_OLD_WOODS = {"oak": "oak", "spruce": "spruce", "birch": "birch", "jungle": "jungle", "acacia": "acacia", "dark_oak": "big_oak"}
+
+def name_as(bid):
+    """Blocks Java names as another (overrideDescription), by that one's Bedrock lang key: turned planks and slabs as
+    the plain ones (Java TurnedPlanks.copyOf); berries hung on a rope as Sweet Berries (Java draws them for the item)."""
+    m = re.fullmatch(r"turned_(\w+)_(planks|slab)", bid)
+    if m:
+        wood, kind = m.groups()
+        if wood == "dawnwood":
+            return f"block.nookworks.dawnwood_{kind}"
+        if wood in _OLD_WOODS:
+            return f"tile.{'planks' if kind == 'planks' else 'wooden_slab'}.{_OLD_WOODS[wood]}.name"
+        return f"tile.{wood}_{kind}.name"
+    return {"hung_sweet_berries": "item.sweet_berries.name"}.get(bid)
+
 def convert_block(bid, bs, block_meta):
-    sm = StateMap(bid, collect_props(bs))
+    props = collect_props(bs)
+    for k, vals in props.items():
+        # Java properties whose blockstate file names only some values (models drawn for "water", none for "empty";
+        # bottles 2..4 drawn over the first): Bedrock needs every value
+        full = next((v for (b, pat), v in behaviors.PROP_VALUES.items() if b in (bid, "*") and re.fullmatch(pat, k)), None)
+        if full:
+            props[k] = [str(x).lower() for x in full]
+        elif len(vals) == 1 and vals[0] not in ("true", "false") and not vals[0].lstrip("-").isdigit():
+            props[k] = ["none"] + vals
+    # properties the Java block has but its models never test (a lamp's light, a planter trimmed): scripts set them
+    for k, vals in behaviors.EXTRA_PROPS.get(bid, {}).items():
+        props.setdefault(k, [str(x).lower() for x in vals])
+    sm = StateMap(bid, props)
     parts = parts_of(bid, bs, sm)
     jp = java_blocks.props(bid)
-    desc = {"identifier": f"nookworks:{bid}", "menu_category": {"category": block_meta.get("category", "construction")}}
+    desc = {"identifier": f"nookworks:{bid}", "menu_category": block_meta.get("menu") or menu_category(bid)}
     if block_meta.get("hidden"):
         desc["menu_category"] = {"category": "none", "is_hidden_in_commands": False}
     states = sm.states_json()
@@ -484,16 +580,30 @@ def convert_block(bid, bs, block_meta):
     env = sm.default_env()
     bb = visible_bbox(parts, env)
     perms = []
-    if jp.get("collision") is False:
+    collides = jp.get("collision") is not False and bid not in behaviors.NO_COLLISION
+    if not collides:
         comps["minecraft:collision_box"] = False
     elif bb and not full:
         comps["minecraft:collision_box"] = box_json(*bb)
     if bb and not full:
         comps["minecraft:selection_box"] = box_json(*bb)
-    if not full:
-        perms += box_permutations(sm, parts, bb, jp.get("collision") is not False)
+    if bid in behaviors.SHAPES:
+        # Java's own outline where the model's differs (a pot's handles stick out past its shape)
+        for cond, lo, hi in behaviors.SHAPES[bid]:
+            box = {"minecraft:selection_box": box_json(lo, hi)}
+            if collides:
+                box["minecraft:collision_box"] = box_json(lo, hi)
+            if cond is None:
+                comps.update(box)
+            else:
+                perms.append({"condition": cond, "components": box})
+    elif not full:
+        perms += box_permutations(sm, parts, bb, collides)
+    if jp.get("collision") is not False and (full or (bb and all(v <= 0 for v in bb[0]) and all(v >= 16 for v in bb[1]))):
+        FULL_CUBE.add(bid)
     # mining
     h = jp.get("hardness", 1.5)
+    HARDNESS[bid] = h
     if h < 0:
         comps["minecraft:destructible_by_mining"] = False
     else:
@@ -502,6 +612,10 @@ def convert_block(bid, bs, block_meta):
     light = jp.get("light", 0)
     if light and not jp.get("light_when"):
         comps["minecraft:light_emission"] = light
+    elif light and "=" in jp["light_when"] and f"nookworks:{jp['light_when'].split('=')[0]}" in states:
+        prop, val = jp["light_when"].split("=")   # lit in one value of an enum (the Hook with glow berries)
+        perms.append({"condition": f"q.block_state('nookworks:{prop}') == '{val}'",
+                      "components": {"minecraft:light_emission": light}})
     elif light and f"nookworks:{jp['light_when']}" in states:
         perms.append({"condition": f"q.block_state('nookworks:{jp['light_when']}')",
                       "components": {"minecraft:light_emission": light}})
@@ -519,20 +633,36 @@ def convert_block(bid, bs, block_meta):
             write_json(BP / f"loot_tables/blocks/{other}.json", {"pools": [{"rolls": 1, "entries": [{"type": "item", "name": f"nookworks:{other}"}]}]})
     if bid.startswith("glazed_potted_"):
         comps["minecraft:display_name"] = "block.nookworks.glazed_flower_pot"
+    if name_as(bid):
+        comps["minecraft:display_name"] = name_as(bid)
     if bid in behaviors.PLACED_ON:
         comps["minecraft:placement_filter"] = {"conditions": [{"allowed_faces": ["up"], "block_filter": behaviors.PLACED_ON[bid]}]}
     for k, v in {**behaviors.extra_components(bid), **block_meta.get("components", {})}.items():
         comps[k] = v
     if bid == "nested_timer":
-        # Java: the pulse powers only the block in front (bones are rotated, not the block, so one permutation a facing)
+        # Java: the pulse powers only the block in front, away from whoever set it down (cardinal_direction is Java's
+        # FACING, towards them; the face is the opposite one: checked by the misc_timer_front test)
+        back = {"north": "south", "south": "north", "east": "west", "west": "east"}
         for f in ("north", "south", "east", "west"):
             perms.append({"condition": f"{behaviors.REDSTONE_WHEN[bid]} && q.block_state('minecraft:cardinal_direction') == '{f}'",
-                          "components": {"minecraft:redstone_producer": {"power": 15, "strongly_powered_face": f, "connected_faces": [f]}}})
+                          "components": {"minecraft:redstone_producer": {"power": 15, "strongly_powered_face": back[f], "connected_faces": [back[f]]}}})
     elif bid in behaviors.REDSTONE_WHEN:
         perms.append({"condition": behaviors.REDSTONE_WHEN[bid], "components": {"minecraft:redstone_producer": {"power": 15}}})
     if bid == "hub_stone":
         for pw in range(1, 16):
             perms.append({"condition": f"q.block_state('nookworks:power') == {pw}", "components": {"minecraft:redstone_producer": {"power": pw}}})
+    if bid == "dice":
+        # the face it rests on on top (a die turned over: opposite faces make 7), and its turn about the up axis
+        faces = {1: (1, 6, 2, 5, 3, 4), 2: (2, 5, 6, 1, 3, 4), 3: (3, 4, 2, 5, 6, 1), 4: (4, 3, 2, 5, 1, 6), 5: (5, 2, 1, 6, 3, 4), 6: (6, 1, 5, 2, 3, 4)}
+        rm = comps["minecraft:material_instances"]["*"]["render_method"]
+        for v, f in faces.items():
+            dmi = {f"t{i}": {"texture": tex_key(f"nookworks:block/dice_{n}"), "render_method": rm} for i, n in enumerate(f)}
+            dmi["*"] = dict(dmi["t0"])
+            perms.append({"condition": f"q.block_state('nookworks:value') == {v}", "components": {"minecraft:material_instances": dmi}})
+        for t in (1, 2, 3):
+            perms.append({"condition": f"q.block_state('nookworks:turn') == {t}", "components": {"minecraft:transformation": {"rotation": [0, 90 * t, 0]}}})
+    if bid == "daemon_door":
+        geo = daemon_door(comps, perms)
     iv = item_visual(bid)
     if iv:
         comps["minecraft:item_visual"] = iv[0]
@@ -561,7 +691,11 @@ def run(block_meta_all):
     blocks_json = {"format_version": [1, 1, 0]}
     for f in sorted((JASSETS / "blockstates").glob("*.json")):
         bid = f.stem
+        if bid in behaviors.NOT_MADE:
+            continue
         bs = json.load(open(f, encoding="utf8"))
+        if bid in behaviors.BLOCKSTATE_FIX:
+            bs = behaviors.BLOCKSTATE_FIX[bid](bs)
         if bid in behaviors.MODEL_OVERRIDE:
             mo = behaviors.MODEL_OVERRIDE[bid]
             if isinstance(mo, list):

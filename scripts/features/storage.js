@@ -1,5 +1,5 @@
 // Storage Barrels (docs/java_spec.md §9): slots × stacks-per-slot, a form for taking and putting in, sorting,
-// in-place upgrades. Contents spill when broken (refused by hand over 256 stacks, as Java's guard).
+// in-place upgrades. Contents spill when broken (refused by hand over storageBreakStackLimit stacks, as Java's guard).
 import { world, system, ItemStack } from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 import { onBlock } from "../lib/blocks.js";
@@ -8,7 +8,9 @@ import { packItem, unpackItem, sameItem, maxStack, packable } from "../lib/store
 import { acceptors, containerOf, dropSlots } from "../lib/inv.js";
 import { itemText } from "../lib/machine.js";
 import { registerInv, entityOf, readSlots, writeSlots, removeQuietly, containerOfBlock } from "../lib/invent.js";
-import { DIRS, add, blockAt, held, setHeld, give, tr, isCreative, setStates, state, safe, consumeHeld } from "../lib/util.js";
+import { DIRS, add, blockAt, held, setHeld, give, tr, isCreative, setStates, state, safe, consumeHeld, actionbar } from "../lib/util.js";
+import { setting } from "./settings.js";
+import { selfDropping } from "./drops.js";
 
 export const TIERS = { iron: [27, 2], gold: [54, 4], diamond: [81, 16], netherite: [108, 256], velarium: [135, 1024] };
 const ORDER = ["iron", "gold", "diamond", "netherite", "velarium"];
@@ -89,8 +91,9 @@ onBlock(BARRELS, {
   },
   beforeBreak: ({ block, player }) => {
     const d = store.getKey(store.keyOf(block));
-    if (d && d.items && stacks(d) > 256 && !isCreative(player)) {
-      system.run(() => player.sendMessage({ rawtext: [tr("message.nookworks.storage.too_full")] }));
+    // Java StorageBreakGuard: over storageBreakStackLimit stacks it is not broken by hand, creative too; said on the action bar
+    if (d && d.items && stacks(d) > setting("storageBreakStackLimit")) {
+      system.run(() => actionbar(player, tr("message.nookworks.storage.too_full")));
       return true;
     }
   },
@@ -189,6 +192,9 @@ async function takeForm(block, d, player, i) {
   if (r.canceled || r.selection === undefined) return;
   const n = opts[r.selection];
   if (!block.isValid || store.get(block) !== d) return; // broken while the form was open
+  // the stack chosen, wherever it is now (another player or a hopper took from before it); gone or sorted: nothing
+  i = d.items.indexOf(e);
+  if (i < 0) return void open(block, player, 0);
   const got = take(block, d, i, n);
   if (got) giveMany(player, got);
   open(block, player, Math.floor(i / PAGE));
@@ -226,8 +232,23 @@ function depositInventory(block, d, player) {
 // ---- Crate: 9 slots in its own screen; keeps what it holds in its item (stack 1)
 const CRATE = "nookworks:crate";
 registerInv("crate", { size: 9 });
+selfDropping.add(CRATE); // its Java table is not rolled as well (it dropped two)
+// a crate carrying contents: read from the item as the tap begins, put back in only by the crate that player sets down
+// in that tap (a tap that opens another crate, or sets nothing down, changes nothing)
+const crateCarried = new Map();
+world.beforeEvents.playerInteractWithBlock.subscribe((e) => {
+  if (e.itemStack?.typeId !== CRATE) return;
+  const raw = e.itemStack.getDynamicProperty("contents");
+  if (raw) crateCarried.set(e.player.id, { raw, t: system.currentTick });
+  else crateCarried.delete(e.player.id);
+});
 onBlock("crate", {
   place: ({ block }) => entityOf(block),
+  placedBy: ({ block, player }) => {
+    const k = crateCarried.get(player.id);
+    crateCarried.delete(player.id);
+    if (k && system.currentTick - k.t <= 1 && block.typeId === CRATE) writeSlots(block, JSON.parse(k.raw));
+  },
   broken: ({ block, dim, player }) => {
     const c = containerOfBlock(block, false);
     const slots = [];
@@ -247,21 +268,6 @@ onBlock("crate", {
     }
     (dim ?? block.dimension).spawnItem(s, block.center());
   },
-});
-// a crate carrying contents: put them back in when it is placed
-world.beforeEvents.playerInteractWithBlock.subscribe((e) => {
-  if (e.itemStack?.typeId !== CRATE || !e.isFirstEvent) return;
-  const raw = e.itemStack.getDynamicProperty("contents");
-  if (!raw) return;
-  const off = { Up: DIRS.up, Down: DIRS.down, North: DIRS.north, South: DIRS.south, East: DIRS.east, West: DIRS.west }[e.blockFace];
-  const pos = add(e.block.location, off);
-  const dim = e.block.dimension;
-  system.run(() => {
-    for (const p of [pos, e.block.location]) {
-      const b = blockAt(dim, p);
-      if (b?.typeId === CRATE) return void writeSlots(b, JSON.parse(raw));
-    }
-  });
 });
 
 /** A small chest-like form over d.slots (crate, magnet chest, ...). */

@@ -1,4 +1,5 @@
 // Java loot tables, evaluated in script (sifting, distillation, block drops with conditions).
+import { ItemStack } from "@minecraft/server";
 import { DATA } from "../generated/data.js";
 import { bedrockId } from "./ids.js";
 
@@ -20,7 +21,15 @@ function num(v, ctx) {
   return v.value ?? 1;
 }
 
+/** A whole number (set_count, rolls): Java's int uniform draws min..max, both ends included. */
+function int(v, ctx) {
+  if ((v?.type ?? "").replace("minecraft:", "") !== "uniform") return Math.floor(num(v, ctx));
+  const lo = Math.floor(num(v.min, ctx)), hi = Math.floor(num(v.max, ctx));
+  return lo + Math.floor(Math.random() * (hi - lo + 1));
+}
+
 function cond(c, ctx) {
+  if (typeof c === "string") c = { condition: "reference", name: c }; // a predicate named in any_of / inverted
   const t = (c.condition ?? c.type ?? "").replace("minecraft:", "");
   switch (t) {
     case "random_chance":
@@ -87,7 +96,7 @@ function applyFns(fns, out, ctx) {
   for (const f of [].concat(fns ?? [])) {
     if (!conds(f.conditions, ctx)) continue;
     const t = (f.function ?? f.type ?? "").replace("minecraft:", "");
-    if (t === "set_count") out.n = f.add ? out.n + Math.floor(num(f.count, ctx)) : Math.floor(num(f.count, ctx));
+    if (t === "set_count") out.n = f.add ? out.n + int(f.count, ctx) : int(f.count, ctx);
     else if (t === "apply_bonus" && (f.formula ?? "").includes("binomial_with_bonus_count")) {
       // crops: extra tries of a chance each, Fortune adding tries
       const tries = (f.parameters?.extra ?? 0) + (ctx.fortune ?? 0);
@@ -99,6 +108,13 @@ function applyFns(fns, out, ctx) {
       if (f.limit?.max !== undefined) out.n = Math.min(out.n, num(f.limit.max, ctx));
       if (f.limit?.min !== undefined) out.n = Math.max(out.n, num(f.limit.min, ctx));
     } else if (t === "copy_components" || t === "copy_state") out.copy = true;
+    else if (t === "set_damage") out.wear = Math.min(1, Math.max(0, num(f.damage, ctx))); // durability left, 0..1
+    else if (t === "explosion_decay" && ctx.explosion) {
+      // each item survives the blast as survives_explosion does (Java: 1 in the radius; no radius here, an even chance)
+      let k = 0;
+      for (let i = 0; i < out.n; i++) if (Math.random() < 0.5) k++;
+      out.n = k;
+    }
   }
 }
 
@@ -135,6 +151,15 @@ function entry(e, ctx, out) {
     applyFns(e.functions, o, ctx);
     applyFns(e.modifier, o, ctx);
     applyFns(e.modifiers, o, ctx);
+    if (o.wear !== undefined) {
+      // Java's set_damage: worn to that much durability left (Mth.floor of the rest as damage)
+      try {
+        const max = new ItemStack(o.id, 1).getComponent("minecraft:durability")?.maxDurability;
+        const dmg = max ? Math.floor((1 - o.wear) * max) : 0;
+        if (dmg > 0) o.dmg = dmg;
+      } catch {}
+      delete o.wear;
+    }
     if (o.n > 0) out.push(o);
     return true;
   }
@@ -162,7 +187,7 @@ export function roll(table, ctx = {}) {
   const out = [];
   for (const pool of table.pools ?? []) {
     if (!conds(pool.conditions, ctx)) continue;
-    const rolls = Math.floor(num(pool.rolls, ctx));
+    const rolls = int(pool.rolls, ctx);
     for (let i = 0; i < rolls; i++) {
       const es = pool.entries ?? [];
       // alternatives/groups are taken in order; plain item lists are weighted

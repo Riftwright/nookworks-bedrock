@@ -59,7 +59,8 @@ async function runAll(prefix) {
   await sleep(60);
   let pass = 0, fail = 0;
   for (const t of tests) {
-    if (prefix !== "all" && !t.name.startsWith(prefix)) continue;
+    const want = prefix.split(/\s+/);
+    if (!want.includes("all") && t.name !== "interactive_list" && !want.some((w) => t.name.startsWith(w))) continue;
     const ctx = new T(t.name);
     try {
       ctx.clear();

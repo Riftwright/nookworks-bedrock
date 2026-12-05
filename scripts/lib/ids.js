@@ -35,6 +35,7 @@ export function matches(ing, typeId) {
 
 /** Looks an item up in a Java data map ({values: {"id"|"#tag": v}}); returns the value or undefined. */
 export function dataMapLookup(map, typeId) {
+  if (map?.remove?.some((r) => (r.startsWith("#") ? tagItems(r.slice(1)).has(typeId) : bedrockId(r) === typeId))) return undefined; // NeoForge's removals (a pufferfish dries to nothing)
   const vals = map?.values ?? map ?? {};
   for (const [k, v] of Object.entries(vals)) {
     if (!k.startsWith("#") && bedrockId(k) === typeId) return v;

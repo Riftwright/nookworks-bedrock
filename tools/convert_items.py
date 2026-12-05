@@ -4,11 +4,16 @@ from PIL import Image
 from paths import *
 import models as M
 import vanilla_tex
+import convert_blocks
 
 item_tex = {}
 warnings = []
-# items whose data is kept on the stack (Bedrock allows that only on unstackable items)
-ONE_A_STACK = {"mob_bottle", "lode_pearl", "magnet", "advanced_magnet", "crate", "copper_tank", "mercury_tank", "experience_tank"}
+# items whose data is kept on the stack (Bedrock allows that only on unstackable items). The Copper Tank stacks as
+# Java's (64): its liquid goes in a code in its lore (scripts/lib/fluids.js keepIn); the Experience Tank keeps nothing.
+ONE_A_STACK = {"mob_bottle", "lode_pearl", "magnet", "advanced_magnet", "crate", "mercury_tank"}
+# item models Java draws with no item of that name (HungItemEntity.SPRIGS: berries hung on a rope): made, but kept out
+# of the creative menu
+MODEL_ONLY = {"hung_sweet_berries"}
 
 def scan_java():
     """id -> {stack, durability, food:(n,sat), fire, places: block id, effect}"""
@@ -45,9 +50,28 @@ def scan_java():
             d = info.setdefault(m.group(2), {})
             d["food"] = (int(m.group(3)), float(m.group(4)))
             if m.group(1) == "bowlFood": d.update(stack=16, bowl=True)
+        # a dish served on its own plate (ModKitchen.plated): eaten, it leaves the Plate
+        for m in re.finditer(r'\bplated\(\s*"([a-z0-9_]+)",\s*(\d+),\s*([\d.]+)F', t):
+            info.setdefault(m.group(1), {}).update(food=(int(m.group(2)), float(m.group(3))), stack=16, converts="nookworks:plate")
+        # registry helpers that set the stack size (ModOil.bottle, ModItems.sorterGear / storage)
+        for m in re.finditer(r'\bbottle\(\s*"([a-z0-9_]+)"\s*\)', t):
+            info.setdefault(m.group(1), {})["stack"] = 16
+        for m in re.finditer(r'\bsorterGear\(\s*"([a-z0-9_]+)",[^;]*?\b(true|false)\)', t):
+            info.setdefault(m.group(1), {})["stack"] = 16
+            if m.group(2) == "true": info[m.group(1)]["fire"] = True
+        for m in re.finditer(r'\bstorage\(\s*"([a-z0-9_]+)"', t):
+            info.setdefault(m.group(1), {}).update(stack=1, fire=True)
+        # ModItems.armor (Velarium armour) and storageUpgrade(..., fireproof): as fire-resistant as their helper makes them
+        for m in re.finditer(r'\barmor\(\s*"([a-z0-9_]+)"', t):
+            info.setdefault(m.group(1), {})["fire"] = True
+        for m in re.finditer(r'\bstorageUpgrade\(\s*"([a-z0-9_]+)",[^;]*?\b(true|false)\)', t):
+            if m.group(2) == "true": info.setdefault(m.group(1), {})["fire"] = True
         for m in re.finditer(r'registerSimpleBlockItem\((?:\w+\.)*(\w+)\)', t):
             if m.group(1) in consts:
                 info.setdefault(consts[m.group(1)], {})["places"] = consts[m.group(1)]
+    # Java RawFoods (startup setting edibleRawFoods, on by default): of what it makes edible only Salt is ours (vanilla
+    # items can't be made food here); eaten in 0.8 s, its 25% nausea in scripts/features/vanilla_like.js
+    info.setdefault("salt", {}).update(food=(1, 0.0), eat=0.8)
     return info
 
 def icon_key(tex_id):
@@ -143,7 +167,7 @@ def convert(block_ids, lang_keys):
             items_out[iid] = {"block": iid}
             continue          # the block's own item, drawn from its geometry
         comps = {}
-        name_key = f"item.nookworks.{iid}" if f"item.nookworks.{iid}" in lang_keys else f"block.nookworks.{iid}"
+        name_key = convert_blocks.name_as(iid) or (f"item.nookworks.{iid}" if f"item.nookworks.{iid}" in lang_keys else f"block.nookworks.{iid}")
         comps["minecraft:display_name"] = {"value": name_key}
         if kind == "flat":
             comps["minecraft:icon"] = icon
@@ -162,8 +186,10 @@ def convert(block_ids, lang_keys):
             comps["minecraft:food"] = {"nutrition": n, "saturation_modifier": s, "can_always_eat": False}
             if d.get("bowl"):
                 comps["minecraft:food"]["using_converts_to"] = "minecraft:bowl"
+            if d.get("converts"):
+                comps["minecraft:food"]["using_converts_to"] = d["converts"]
             comps["minecraft:use_animation"] = "eat"
-            comps["minecraft:use_modifiers"] = {"use_duration": 1.6, "movement_modifier": 0.35}
+            comps["minecraft:use_modifiers"] = {"use_duration": d.get("eat", 1.6), "movement_modifier": 0.35}
         if places:
             comps["minecraft:block_placer"] = {"block": f"nookworks:{places}"}
             if places == iid:
@@ -171,4 +197,14 @@ def convert(block_ids, lang_keys):
         if d.get("fire"):
             comps["minecraft:fire_resistant"] = {"value": True}
         items_out[iid] = {"components": comps}
+    # a Cut Flower per flower (Java: one item with the flower in a component)
+    import convert
+    for kind, mid in convert.cut_flower_kinds():
+        if kind == "generic":
+            continue
+        model = M.load(mid)
+        tex = M.resolve_tex(model, model["textures"].get("layer0")) if model.get("textures") else None
+        items_out[f"cut_flower_{kind}"] = {"components": {
+            "minecraft:display_name": {"value": f"item.nookworks.cut_flower_{kind}"},
+            "minecraft:icon": icon_key(tex or f"nookworks:item/cut_flower/{kind}"), "minecraft:max_stack_size": 64}}
     return items_out, info

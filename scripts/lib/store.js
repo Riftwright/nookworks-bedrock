@@ -90,9 +90,36 @@ export function flush() {
   dirty.clear();
 }
 
+/** A long string kept in world properties: one holds at most 32767 characters (more throws), so it goes in parts,
+ * `key`, `key#1`, `key#2`... For lists that grow with the world (coated blocks, cut vines). */
+const PART = 32000;
+export function setBig(key, s) {
+  let i = 0;
+  for (; i === 0 || i * PART < s.length; i++) world.setDynamicProperty(i ? `${key}#${i}` : key, s.slice(i * PART, (i + 1) * PART) || undefined);
+  for (; world.getDynamicProperty(`${key}#${i}`) !== undefined; i++) world.setDynamicProperty(`${key}#${i}`, undefined);
+}
+export function getBig(key) {
+  let s = world.getDynamicProperty(key);
+  if (typeof s !== "string") return s;
+  for (let i = 1, p; typeof (p = world.getDynamicProperty(`${key}#${i}`)) === "string"; i++) s += p;
+  return s;
+}
+
+/** Forgets the "nothing stored here" answers (every place ever looked at keeps one, so a long session grows the
+ * cache without end); data and pending writes stay. Returns how many went. */
+let pruneAt = 8192;
+export function prune(limit = pruneAt) {
+  if (cache.size <= limit) return 0;
+  let n = 0;
+  for (const [k, v] of cache) if (v === null && !dirty.has(k)) cache.delete(k), n++;
+  pruneAt = Math.max(8192, cache.size * 2);
+  return n;
+}
+
 system.runInterval(() => {
   try {
     flush();
+    prune();
   } catch (e) {
     console.error("[nookworks] store flush " + e);
   }
@@ -164,7 +191,9 @@ export function unpackItem(o) {
 /** Two packed items that would stack together. */
 export function sameItem(a, b) {
   if (!a || !b) return false;
-  return a.id === b.id && !a.dmg && !b.dmg && !a.ench && !b.ench && !a.dp && !b.dp && a.name === b.name;
+  // the lore too: what a laden machine, plate or tray carries is written there, and Bedrock stacks only alike lore
+  return a.id === b.id && !a.dmg && !b.dmg && !a.ench && !b.ench && !a.dp && !b.dp && a.name === b.name &&
+    (a.lore ?? []).join("\n") === (b.lore ?? []).join("\n");
 }
 
 export function maxStack(id) {

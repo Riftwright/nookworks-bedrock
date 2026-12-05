@@ -1,5 +1,6 @@
 // Small helpers shared by every feature.
 import { world, system, ItemStack, EquipmentSlot, GameMode } from "@minecraft/server";
+import { DATA } from "../generated/data.js";
 
 export const NS = "nookworks";
 export const id = (name) => (name.includes(":") ? name : `${NS}:${name}`);
@@ -141,13 +142,23 @@ export function actionbar(player, msg) {
   } catch {}
 }
 
+const nameKeyOf = new Map();
+/** rawtext for an item's name: ours by the converter's name key (an item's or its block's), vanilla's by the game's
+ * own localization key (a block's is tile.<id>.name, not item.<id>.name). */
 export function itemName(typeId) {
-  // the localization key Bedrock uses for an item's name
-  if (typeId.startsWith(NS + ":")) {
-    const s = short(typeId);
-    return { translate: `item.nookworks.${s}`, fallback: `block.nookworks.${s}` };
+  let k = nameKeyOf.get(typeId);
+  if (k === undefined) {
+    k = typeId.startsWith(NS + ":") ? DATA.nameKeys?.[short(typeId)] ?? `item.${NS}.${short(typeId)}` : null;
+    if (!k) {
+      try {
+        k = new ItemStack(typeId, 1).localizationKey;
+      } catch {
+        k = null;
+      }
+    }
+    nameKeyOf.set(typeId, k);
   }
-  return { translate: `item.${typeId.replace("minecraft:", "")}.name` };
+  return k ? { translate: k } : { text: typeId };
 }
 
 const PASSABLE = /air|water|lava|flower|tulip|orchid|allium|bluet|daisy|poppy|dandelion|cornflower|lily_of|rose|grass$|short_grass|tall_grass|fern|bush|sapling|torch|rail|button|lever|sign|banner|carpet|snow_layer|vine|kelp|seagrass|mushroom$|fungus|roots|wheat|carrots|potatoes|beetroot|redstone_wire|tripwire|pressure_plate|light_block|fire|ladder|cobweb|web$|sugar_cane|reeds|coral_fan|pointed_dripstone|candle|frame|rope|thin_rope|hung_light|crop|corn$|onions|rice|propagule|sprout/;

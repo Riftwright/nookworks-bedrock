@@ -26,10 +26,19 @@ def model_path(mid):
         return JASSETS / "models" / (p + ".json")
     return VANILLA_JAVA / "assets/minecraft/models" / (p + ".json")
 
+# models Java draws by a renderer at an offset: id -> (Java model, [dx, dy, dz] px); behaviors.py fills it
+SHIFTED = {}
+
 @lru_cache(maxsize=None)
 def load(mid):
     """Merged model: {'textures': {...}, 'elements': [...]|None, 'chain': [ids]}"""
     mid = norm_id(mid)
+    if mid in SHIFTED:
+        src, d = SHIFTED[mid]
+        base = load(src)
+        move = lambda p: [a + b for a, b in zip(p, d)]
+        els = [{**el, "from": move(el["from"]), "to": move(el["to"])} for el in base["elements"] or []]
+        return {**base, "elements": els, "chain": [mid] + base["chain"]}
     if mid in ("minecraft:builtin/generated", "minecraft:builtin/entity"):
         return {"textures": {}, "elements": None, "chain": [mid]}
     f = model_path(mid)

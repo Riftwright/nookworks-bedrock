@@ -7,9 +7,9 @@ Hand-written parts live outside the generated folders: scripts/ (the Script API 
 UI and any JSON written by hand), both copied in on top."""
 import json, re, shutil, uuid
 from paths import *
-import convert_blocks, convert_items, java_tags, tool_items, convert_posters
+import convert_blocks, convert_items, java_tags, tool_items, convert_posters, convert_sounds
 
-VERSION = [1, 0, 3]
+VERSION = [1, 1, 0]
 MIN_ENGINE = [1, 26, 60]
 SERVER_VERSION = "2.11.0"     # @minecraft/server, stable
 SERVER_UI_VERSION = "2.3.0"   # @minecraft/server-ui, stable
@@ -48,7 +48,7 @@ RENAMES = {
     "minecraft:oak_door": "minecraft:wooden_door", "minecraft:oak_trapdoor": "minecraft:trapdoor",
     "minecraft:oak_fence_gate": "minecraft:fence_gate", "minecraft:oak_button": "minecraft:wooden_button",
     "minecraft:oak_pressure_plate": "minecraft:wooden_pressure_plate", "minecraft:spectral_arrow": "minecraft:arrow",
-    "minecraft:light_gray_glazed_terracotta": "minecraft:silver_glazed_terracotta", "minecraft:fire": "minecraft:fire",
+    "minecraft:light_gray_glazed_terracotta": "minecraft:silver_glazed_terracotta",
 }
 
 for _c in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"):
@@ -79,10 +79,63 @@ def write_json(path, obj):
 CROP_BLOCKS = {
     "rice": {"minecraft:liquid_detection": {"detection_rules": [{"liquid_type": "water", "can_contain_liquid": True, "on_liquid_touches": "no_reaction"}]}},
 }
-PLANTS_ON = {"corn_kernels": ["minecraft:farmland", "nookworks:nourished_soil"], "onion": ["minecraft:farmland", "nookworks:nourished_soil"],
-             "sunflower_seeds": ["minecraft:farmland", "nookworks:nourished_soil"], "end_seed": ["minecraft:farmland", "nookworks:nourished_soil", "minecraft:dirt", "minecraft:grass_block"],
-             "rare_seed": ["minecraft:dirt", "minecraft:grass_block", "minecraft:podzol", "minecraft:moss_block", "minecraft:farmland", "nookworks:nourished_soil"],
-             "brown_rice": ["minecraft:dirt", "minecraft:grass_block", "minecraft:farmland", "minecraft:mud", "minecraft:clay", "nookworks:nourished_soil"]}
+# (crops on farmland or tilled Nourished Soil, Java SUPPORTS_CROPS + FertileSoilBlock.canSustainPlant; the sapling on
+# SUPPORTS_VEGETATION)
+_CROP_BED = ["minecraft:farmland", {"name": "nookworks:nourished_soil", "states": {"nookworks:tilled": True}}]
+PLANTS_ON = {"corn_kernels": _CROP_BED, "onion": _CROP_BED, "sunflower_seeds": _CROP_BED, "end_seed": _CROP_BED,
+             "rare_seed": ["minecraft:dirt", "minecraft:grass_block", "minecraft:podzol", "minecraft:coarse_dirt", "minecraft:dirt_with_roots", "minecraft:mud",
+                           "minecraft:muddy_mangrove_roots", "minecraft:mycelium", "minecraft:moss_block", "minecraft:pale_moss_block", "minecraft:farmland", "nookworks:nourished_soil"],
+             "brown_rice": ["minecraft:dirt", "minecraft:grass_block", "minecraft:farmland", "minecraft:mud", "minecraft:clay", "nookworks:nourished_soil",
+                            "minecraft:podzol", "minecraft:mycelium", "minecraft:coarse_dirt", "minecraft:dirt_with_roots"]}
+
+# Java's FuelAndCompost (burn times are vanilla's named amounts, in ticks; compost chances in a hundred)
+_BURN = {"COOKING_TIME_WOOD_BLOCKS": 300, "COOKING_TIME_WOOD_SLABS": 150, "COOKING_TIME_WOOD_ITEMS_LARGE": 200,
+         "COOKING_TIME_HANGING_SIGNS": 800, "COOKING_TIME_BOATS": 1200, "COOKING_TIME_WOOD_ITEMS_EXTRA_SMALL": 100,
+         "COOKING_TIME_DRY_PLANTS": 100, "COOKING_TIME_BAMBOO": 50, "COOKING_TIME_COAL_BLOCK": 16000,
+         "COOKING_TIME_WOOD_ITEMS_SMALL": 100}
+_COMPOST = {"COMPOSTABLE_LOW": 30, "COMPOSTABLE_LOW_MEDIUM": 50, "COMPOSTABLE_MEDIUM": 65, "COMPOSTABLE_MEDIUM_HIGH": 85}
+
+def fuel_and_compost():
+    """item -> {"fuel": seconds} / {"compost": chance}, read from Java's registry/FuelAndCompost.java."""
+    src = (JSRC / "registry/FuelAndCompost.java").read_text(encoding="utf8")
+    src = re.sub(r"//.*", "", src)
+    out = {}
+    woods = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak", "poplar",
+             "bamboo", "dawnwood"]   # ModWoods.SUPPORT_WOODS without crimson and warped
+    for kind, fn in (("burns", _BURN), ("compost", _COMPOST)):
+        for m in re.finditer(kind + r"\(event,\s*ContextIntProviders\.(\w+),([^;]*)\);", src):
+            amount = fn.get(m.group(1))
+            if amount is None:
+                continue
+            names = re.findall(r'"([a-z0-9_]+)"', m.group(2))
+            if "wood + " in m.group(2):
+                names = [w + s for w in woods for s in names]
+            for n in names:
+                out.setdefault(n, {})["fuel" if kind == "burns" else "compost"] = amount / 20 if kind == "burns" else amount
+    return out
+
+_GEAR = ("sword", "axe", "pickaxe", "shovel", "hoe", "helmet", "chestplate", "leggings", "boots")
+
+def menu_of(iid, comps):
+    """Bedrock's creative menu for an item (Bedrock has no tabs of our own): a block's own item where its block goes;
+    tools, weapons and armour in Equipment beside vanilla's of the kind; seeds in Nature; the rest in Items."""
+    if iid in convert_items.MODEL_ONLY:
+        return {"category": "none"}
+    bpl = comps.get("minecraft:block_placer") or {}
+    if bpl.get("replace_block_item") and bpl.get("block") == f"nookworks:{iid}":
+        return convert_blocks.menu_category(iid)
+    kind = next((k for k in _GEAR if iid.endswith("_" + k)), None)
+    if kind and ("minecraft:durability" in comps or "minecraft:wearable" in comps):
+        return {"category": "equipment", "group": f"minecraft:itemGroup.name.{kind}"}
+    if iid.endswith("chest_boat"):
+        return {"category": "equipment", "group": "minecraft:itemGroup.name.chestboat"}
+    if iid.endswith("_boat"):
+        return {"category": "equipment", "group": "minecraft:itemGroup.name.boat"}
+    if any(c in comps for c in ("minecraft:durability", "minecraft:wearable", "minecraft:digger", "minecraft:cooldown")):
+        return {"category": "equipment"}
+    if bpl and iid in PLANTS_ON:
+        return {"category": "nature", "group": "minecraft:itemGroup.name.seed"}
+    return {"category": "items"}
 
 def stable_uuid(name):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "nookworks-bedrock/" + name))
@@ -107,6 +160,49 @@ def manifests():
     write_json(BP / "manifest.json", bp)
     write_json(RP / "manifest.json", rp)
 
+# ---------------------------------------------------------------- cut flowers
+# Java's Cut Flower is one item carrying which flower it is (component nookworks:flower); Bedrock keeps item data only
+# on unstackable items, so each flower is an item of its own: nookworks:cut_flower_<flower> ("Cut %s").
+def cut_flower_kinds():
+    f = JASSETS / "items/cut_flower.json"
+    if not f.exists():
+        return []
+    out = []
+    for c in json.load(open(f, encoding="utf8"))["model"].get("cases", []):
+        whens = c["when"] if isinstance(c["when"], list) else [c["when"]]
+        for w in whens:
+            out.append((w.split(":")[1], c["model"]["model"]))
+    return out
+
+def _title(kind):
+    small = {"of", "the"}
+    return " ".join(w if w in small and i else w.capitalize() for i, w in enumerate(kind.split("_")))
+
+def vanilla_names(langs, english):
+    """English vanilla name -> that name in each Bedrock language, from the game's own lang files (local install),
+    cached in .cache/bedrock_names.json."""
+    cache = CACHE / "bedrock_names.json"
+    have = json.load(open(cache, encoding="utf8")) if cache.exists() else {}
+    if all(e in have.get("en_US", {}) for e in english):
+        return have
+    from paths import bedrock_install
+    try:
+        root = bedrock_install() / "data/resource_packs/vanilla/texts"
+        tables = {bl: dict(l.split("=", 1) for l in (root / f"{bl}.lang").read_text(encoding="utf8").splitlines()
+                           if "=" in l and not l.startswith("#")) for bl in langs if (root / f"{bl}.lang").exists()}
+    except Exception:
+        return have
+    en = tables.get("en_US", {})
+    keys = {}
+    for e in english:
+        k = next((k for k, v in en.items() if v.split("	")[0].strip() == e and k.startswith("tile.")), None) or             next((k for k, v in en.items() if v.split("	")[0].strip() == e), None)
+        if k:
+            keys[e] = k
+    out = {bl: {e: tables[bl].get(k, e).split("	")[0].strip() for e, k in keys.items()} for bl in tables}
+    cache.parent.mkdir(exist_ok=True)
+    json.dump(out, open(cache, "w", encoding="utf8"), ensure_ascii=False, indent=0)
+    return out
+
 LANG_ADD = {}   # key -> (part key, part key): written as "<part1>: <part2>" in every language
 
 def lang():
@@ -123,8 +219,15 @@ def lang():
         texts[bl] = d
         keys |= set(d)
     en = texts["en_US"]
+    kinds = [k for k, _ in cut_flower_kinds() if k != "generic"]
+    names = vanilla_names(list(texts), [_title(k) for k in kinds])
     for bl, d in texts.items():
         merged = dict(en); merged.update(d)
+        of = merged.get("item.nookworks.cut_flower.of", "Cut %s")
+        for k in kinds:
+            e = _title(k)
+            merged[f"item.nookworks.cut_flower_{k}"] = of.replace("%s", names.get(bl, {}).get(e) or names.get("en_US", {}).get(e) or e)
+        keys |= {f"item.nookworks.cut_flower_{k}" for k in kinds}
         for k, (a, b) in LANG_ADD.items():
             merged[k] = f"{merged.get(a, a)}: {merged.get(b, b)}"
         lines = []
@@ -203,6 +306,52 @@ def result_of(r):
 STACK_ONE = set()
 EMPTY_TAGS = set()
 
+# Java's start-up settings as they are by default (NookworksStartupConfig): recipes made or left out by them
+SETTING_DEFAULTS = {"flour_bakery": True, "vanilla_bread": True}
+
+def condition_holds(c):
+    """A NeoForge recipe condition with every feature on and every setting at its default."""
+    t = c.get("type", "")
+    if t in ("nookworks:available", "nookworks:feature", "neoforge:true"):
+        return True
+    if t == "nookworks:setting":
+        if c["setting"] not in SETTING_DEFAULTS:
+            warnings.append(f"recipe condition on unknown setting {c['setting']} (taken as on)")
+        return SETTING_DEFAULTS.get(c["setting"], True) == c.get("is", True)
+    if t == "neoforge:not":
+        return not condition_holds(c["value"])
+    if t == "neoforge:and":
+        return all(condition_holds(x) for x in c["values"])
+    if t == "neoforge:or":
+        return any(condition_holds(x) for x in c["values"])
+    if t == "neoforge:false":
+        return False
+    warnings.append(f"recipe condition {t} not known (taken as true)")
+    return True
+
+warnings = []
+
+def disable_vanilla_recipes():
+    """Java replaces some vanilla recipes (data/minecraft/recipe) under a condition: where it leaves vanilla's out by
+    default (cookies, cake and pumpkin pie of wheat while the flour bakery is on), Bedrock's own recipe of that name is
+    overridden by one no crafting table takes."""
+    out = 0
+    for f in sorted((JDATA / "minecraft/recipe").glob("*.json")):
+        r = json.load(open(f, encoding="utf8"))
+        conds = r.get("neoforge:conditions")
+        if not conds or all(condition_holds(c) for c in conds):
+            continue
+        kind = "minecraft:recipe_shaped" if r["type"].endswith("shaped") else "minecraft:recipe_shapeless"
+        body = {"description": {"identifier": f"minecraft:{f.stem}"}, "tags": ["nookworks_unused"],
+                "unlock": [{"item": "minecraft:barrier"}], "result": {"item": bid(r["result"]["id"])}}
+        if kind.endswith("shaped"):
+            body.update(pattern=["#"], key={"#": {"item": "minecraft:barrier"}})
+        else:
+            body["ingredients"] = [{"item": "minecraft:barrier"}]
+        write_json(BP / f"recipes/vanilla_off_{f.stem}.json", {"format_version": "1.21.60", kind: body})
+        out += 1
+    return out
+
 def convert_recipes(tags):
     out_dir = BP / "recipes"
     if out_dir.exists():
@@ -212,6 +361,8 @@ def convert_recipes(tags):
     files = sorted((JDATA / "nookworks/recipe").rglob("*.json"))
     for f in files:
         r = json.load(open(f, encoding="utf8"))
+        if not all(condition_holds(c) for c in r.get("neoforge:conditions", [])):
+            continue          # left out by default in Java (soap without a pot: only with the kitchen off)
         name = str(f.relative_to(JDATA / "nookworks/recipe")).replace("\\", "/")[:-5].replace("/", "_")
         t = r["type"].replace("minecraft:", "").replace("nookworks:heating", "smelting").replace("nookworks:blast_heating", "blasting")
         rid = f"nookworks:{name}"
@@ -224,7 +375,14 @@ def convert_recipes(tags):
                     "pattern": r["pattern"], "key": combo, "result": result_of(r)}})
         elif t == "crafting_shapeless":
             slots = {str(i): ingredient_options(v, tags) for i, v in enumerate(r["ingredients"])}
-            for i, combo in enumerate(expand(slots)):
+            # order does not matter in a shapeless recipe: one recipe for each mix (three eggs of three kinds: 10)
+            combos, seen = [], set()
+            for c in expand(slots, limit=4096):
+                sig = tuple(sorted(json.dumps(v, sort_keys=True) for v in c.values()))
+                if sig not in seen:
+                    seen.add(sig)
+                    combos.append(c)
+            for i, combo in enumerate(combos[:24]):
                 recs.append({"minecraft:recipe_shapeless": {
                     "description": {"identifier": rid + (f"_{i}" if i else "")}, "tags": ["crafting_table"],
                     "ingredients": list(combo.values()), "result": result_of(r)}})
@@ -233,12 +391,11 @@ def convert_recipes(tags):
             for i, combo in enumerate(expand(slots)):
                 recs.append({"minecraft:recipe_shapeless": {
                     "description": {"identifier": rid + (f"_{i}" if i else "")}, "tags": ["crafting_table"],
-                    "ingredients": [combo["a"], combo["b"]], "result": result_of(r)}})
+                    "ingredients": [combo["a"]] + [combo["b"]] * r.get("material_count", 1), "result": result_of(r)}})
         elif t in ("smelting", "blasting", "smoking", "campfire_cooking"):
+            # Java gives the smoker its own recipes (every food has a _from_smoking twin)
             tag = {"smelting": ["furnace"], "blasting": ["blast_furnace"], "smoking": ["smoker"],
                    "campfire_cooking": ["campfire", "soul_campfire"]}[t]
-            if t == "smelting" and re.search(r"food|meat|fish|egg|corn|potato|rice", json.dumps(r)):
-                tag = ["furnace", "smoker"]
             for i, o in enumerate(ingredient_options(r["ingredient"], tags)):
                 recs.append({"minecraft:recipe_furnace": {
                     "description": {"identifier": rid + (f"_{i}" if i else "")}, "tags": tag,
@@ -273,7 +430,7 @@ def convert_recipes(tags):
         for i, rec in enumerate(recs):
             write_json(out_dir / f"{name}{'_' + str(i) if i else ''}.json", {"format_version": "1.21.60", **rec})
             n += 1
-    return machine, n
+    return machine, n + disable_vanilla_recipes()
 
 # ---------------------------------------------------------------- loot
 
@@ -325,13 +482,36 @@ def simple_self_drop(lt, block):
     return e.get("type") == "minecraft:item" and e.get("name") == f"nookworks:{block}" and not e.get("functions") \
         and not e.get("conditions") and not pools[0].get("conditions", [{"type": "minecraft:survives_explosion"}])[0].get("type", "").endswith("table_bonus")
 
+def _plain_pool(p):
+    """A pool of whole items, always one each (bar a blast): Bedrock's own loot table can give it."""
+    cs = p.get("condition", p.get("conditions", []))
+    cs = cs if isinstance(cs, list) else [cs]
+    es = p.get("entries", [])
+    return bool(es) and p.get("rolls", 1) == 1 and all(str(c.get("type", c.get("condition", ""))).endswith("survives_explosion") for c in cs) \
+        and all(e.get("type") == "minecraft:item" and not any(k in e for k in ("modifier", "functions", "condition", "conditions")) for e in es)
+
+# blocks whose plain pools went to Bedrock's own table (behaviors.NATIVE_LOOT) -> that table's path
+NATIVE_TABLES = {}
+
 def convert_loot(block_ids):
     """Plain drops stay with Bedrock; anything conditional is evaluated by the script from the Java table."""
+    from behaviors import NATIVE_LOOT
     scripted = {}
     for f in (JDATA / "nookworks/loot_table/blocks").glob("*.json"):
         b = f.stem
         lt = json.load(open(f, encoding="utf8"))
-        if b in block_ids and not simple_self_drop(lt, b):
+        if b in NATIVE_LOOT and b in block_ids:
+            # a plant Bedrock pops off its ground drops what its own table gives: the plain pools go there, the rest
+            # (a ripe onion's extra) is still rolled by the script when it is broken
+            plain = [p for p in lt.get("pools", []) if _plain_pool(p)]
+            rest = [p for p in lt.get("pools", []) if not _plain_pool(p)]
+            path = f"loot_tables/blocks/{b}.json"
+            write_json(BP / path, {"pools": [{"rolls": 1, "entries": [{"type": "item", "name": bid(e["name"]), "weight": e.get("weight", 1)}
+                                                                      for e in p["entries"]]} for p in plain]})
+            NATIVE_TABLES[b] = path
+            if rest:
+                scripted[b] = normalise_loot({**lt, "pools": rest})
+        elif b in block_ids and not simple_self_drop(lt, b):
             scripted[b] = normalise_loot(lt)
     write_json(BP / "loot_tables/empty.json", {"pools": []})
     return scripted
@@ -341,7 +521,7 @@ def convert_loot(block_ids):
 def export_script_data(machine_recipes, scripted_loot, tags, items_info, block_states, lang_keys):
     names = {}
     for i in set(items_info) | set(block_states) | {p.stem for p in (JASSETS / "items").glob("*.json")}:
-        names[i] = f"item.nookworks.{i}" if f"item.nookworks.{i}" in lang_keys else f"block.nookworks.{i}"
+        names[i] = convert_blocks.name_as(i) or (f"item.nookworks.{i}" if f"item.nookworks.{i}" in lang_keys else f"block.nookworks.{i}")
     data = {"nameKeys": names, "dataMaps": {}, "loot": {}, "machineRecipes": machine_recipes, "blockLoot": scripted_loot,
             "features": json.load(open(JRES / "nookworks/features.json", encoding="utf8")),
             "blockStates": block_states, "items": items_info, "renames": {k: bid(k) for k in RENAMES}, "posters": {}}
@@ -462,6 +642,8 @@ def main():
     scripted_loot = convert_loot(all_blocks)
     for b in scripted_loot:
         meta.setdefault(b, {}).setdefault("components", {})["minecraft:loot"] = "loot_tables/empty.json"
+    for b, path in NATIVE_TABLES.items():
+        meta.setdefault(b, {}).setdefault("components", {})["minecraft:loot"] = path
     for b, c in CROP_BLOCKS.items():
         meta.setdefault(b, {}).setdefault("components", {}).update(c)
     convert_blocks.copy_textures()
@@ -488,21 +670,45 @@ def main():
             c = it["components"]
             c.setdefault("minecraft:tags", {"tags": []})["tags"].append(tag)
             c["minecraft:fuel"] = {"duration": fuel}
+    fc_all = fuel_and_compost()
+    for k, _ in cut_flower_kinds():
+        if "cut_flower" in fc_all and k != "generic":
+            fc_all[f"cut_flower_{k}"] = fc_all["cut_flower"]
+    for iid, fc in fc_all.items():
+        it = items.get(iid)
+        if it is None:
+            continue
+        if "block" in it or not it.get("components"):
+            # a block's own item: given an item file of its own to carry the fuel / compost components
+            it.pop("block", None)
+            blk = json.load(open(BP / f"blocks/{iid}.json", encoding="utf8"))["minecraft:block"]["components"]
+            mi = blk.get("minecraft:material_instances", {})
+            tkey = (mi.get("north") or mi.get("*") or {}).get("texture")
+            ikey = "nwb_" + iid
+            if ikey not in convert_items.item_tex:
+                convert_items.item_tex[ikey] = terrain.get(tkey, "textures/misc/missing_texture")
+            it["components"] = {"minecraft:display_name": {"value": f"block.nookworks.{iid}"}, "minecraft:icon": ikey,
+                                "minecraft:block_placer": {"block": f"nookworks:{iid}", "replace_block_item": True}}
+        if "fuel" in fc:
+            it["components"]["minecraft:fuel"] = {"duration": fc["fuel"]}
+        if "compost" in fc:
+            it["components"]["minecraft:compostable"] = {"composting_chance": fc["compost"]}
     for iid, it in items.items():
         bp_ = it.get("components", {}).get("minecraft:block_placer")
         if bp_ and iid in PLANTS_ON:
             bp_["use_on"] = PLANTS_ON[iid]
-        if iid in ("vegetable_oil_bucket", "biodiesel_bucket"):
-            it.setdefault("components", {})["minecraft:fuel"] = {"duration": 800}
-        if iid in ("dawnwood_sapling", "dawnwood_leaves", "rare_seed", "corn_kernels", "sunflower_seeds", "rice_bran", "oil_cake") and "components" in it:
-            it["components"]["minecraft:compostable"] = {"composting_chance": 30 if "leaves" in iid or "seed" in iid or "kernels" in iid else 65}
         tc = tool_items.components(iid)
         if tc and "components" in it:
             it["components"].update(tc)
         if "components" in it:
             write_json(BP / f"items/{iid}.json", {"format_version": "1.21.90", "minecraft:item": {
-                "description": {"identifier": f"nookworks:{iid}", "menu_category": {"category": "items"}},
+                "description": {"identifier": f"nookworks:{iid}", "menu_category": menu_of(iid, it["components"])},
                 "components": it["components"]}})
+    for iid, comps in tool_items.extra_items(items).items():   # lit magnets, Earthmover hammers (tool_items.py)
+        STACK_ONE.add(f"nookworks:{iid}")
+        write_json(BP / f"items/{iid}.json", {"format_version": "1.21.90", "minecraft:item": {
+            "description": {"identifier": f"nookworks:{iid}", "menu_category": {"category": "none"}},
+            "components": comps}})
     for name, a in tool_items.attachables().items():
         write_json(RP / f"attachables/{name}.json", a)
     write_json(RP / "textures/terrain_texture.json", {"resource_pack_name": "nookworks", "texture_name": "atlas.terrain",
@@ -518,9 +724,21 @@ def main():
     machine, nrec = convert_recipes(tags)
     export_script_data(machine, scripted_loot, tags, items_info, block_states, lang_keys)
     _patch_data("posterIndex", poster_index)
+    _patch_data("sounds", convert_sounds.run())
+    import behaviors as _bh   # tools: block facts scripts can't ask Bedrock (hardness, full cube, a Java block entity)
+    _patch_data("hardness", convert_blocks.HARDNESS)
+    _patch_data("fullCube", sorted(convert_blocks.FULL_CUBE))
+    _patch_data("blockEntities", sorted(_bh.TICKING | _bh.KEEPS_DATA | _bh.KEEPS_CONTENTS))
+    # the mod's items' furnace burn times in ticks, for the Generator (a script can't read an item's minecraft:fuel)
+    _patch_data("fuel", {f"nookworks:{i}": round(it["components"]["minecraft:fuel"]["duration"] * 20)
+                         for i, it in items.items() if "minecraft:fuel" in it.get("components", {})})
     ja = json.load(open(JASSETS / "lang/ja_jp.json", encoding="utf8"))
     _patch_data("nameJa", {b: ja.get(f"block.nookworks.{b}") or ja.get(f"item.nookworks.{b}") or b for b in block_ids})
+    # machine statuses and modes in Japanese, for the names shown over machines (a name tag takes no translation)
+    _patch_data("langJa", {k: v for k, v in ja.items() if k.startswith(("gui.nookworks.machine.status.", "gui.nookworks.redstone"))})
     inventory_entities()
+    import convert_vases   # flowers in vases: an entity drawn as Java's vase_flower models
+    _patch_data("vaseKinds", convert_vases.run())
     copy_overlay()
     if (JASSETS / "../../pack.png").exists():
         pass
@@ -529,7 +747,7 @@ def main():
         src = ROOT / "src_packs/pack_icon.png"
         if src.exists():
             shutil.copyfile(src, p / "pack_icon.png")
-    w = convert_blocks.warnings + convert_items.warnings + [f"unknown bedrock id {u}" for u in sorted(UNKNOWN)] + [f"empty tag #{t}" for t in sorted(EMPTY_TAGS)]
+    w = convert_blocks.warnings + convert_items.warnings + convert_sounds.warnings + warnings + [f"unknown bedrock id {u}" for u in sorted(UNKNOWN)] + [f"empty tag #{t}" for t in sorted(EMPTY_TAGS)]
     (ROOT / ".cache").mkdir(exist_ok=True)
     (ROOT / ".cache/convert_warnings.txt").write_text("\n".join(w), encoding="utf8")
     print(f"blocks {len(block_ids)}, items {sum(1 for i in items.values() if 'components' in i)} (+{sum(1 for i in items.values() if 'block' in i)} block items), "

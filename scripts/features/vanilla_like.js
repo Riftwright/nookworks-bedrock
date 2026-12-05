@@ -1,8 +1,10 @@
-// Dawnwood's door, trapdoor, fence gate, button, pressure plate, fence, slab and stairs: what vanilla's own do.
+// Dawnwood's door, trapdoor, fence gate, button, pressure plate, fence, slab and stairs: what vanilla's own do; the
+// two-high blocks' drop.
 import { ItemStack, world } from "@minecraft/server";
 import { onBlock, onItemTap, onAnyBreak } from "../lib/blocks.js";
 import { DIRS, OPPOSITE, add, blockAt, setStates, state, id, held, consumeHeld, later, isCreative } from "../lib/util.js";
 import { connects, solid, refresh } from "./connect.js";
+import { dropLoot } from "./drops.js";
 
 const W = "dawnwood";
 const sound = (block, s) => {
@@ -11,16 +13,20 @@ const sound = (block, s) => {
   block.dimension.playSound(s, block.location);
 };
 
-// ---- two-high blocks: one item for the pair (the halves' own loot is empty)
-const TWO_HIGH = new Set(["nookworks:dawnwood_door", "nookworks:daemon_door", "nookworks:if_mirror", "nookworks:standing_mirror", "nookworks:recycler"]);
-onAnyBreak(({ block, dim, perm, player, typeId, explosion }) => {
-  if (!TWO_HIGH.has(typeId) || (player && isCreative(player))) return;
-  if (explosion && perm.getState("nookworks:half") === "upper") return; // a blast takes both: the lower half drops it
-  dim.spawnItem(new ItemStack(typeId, 1), block.center());
+// ---- two-high blocks: one item for the pair. The lower half drops it by its Java table (drops.js; a blast too).
+//      Broken at the upper half (whose table gives nothing), the lower half goes with it and drops what it drops (Java:
+//      updateShape takes it, its loot rolled). (The Recycler drops its own, with its power: machines.js)
+const TWO_HIGH = new Set(["nookworks:dawnwood_door", "nookworks:daemon_door", "nookworks:if_mirror", "nookworks:standing_mirror"]);
+onAnyBreak(({ block, dim, perm, player, item, typeId }) => {
+  if (!TWO_HIGH.has(typeId) || (player && isCreative(player)) || perm.getState("nookworks:half") !== "upper") return;
+  const lower = blockAt(dim, add(block.location, DIRS.down));
+  if (lower?.typeId !== typeId || lower.permutation.getState("nookworks:half") !== "lower") return;
+  dropLoot(dim, lower.location, typeId, lower.permutation, { item, player });
 });
-world.afterEvents.blockExplode.subscribe((e) => {
-  const t = e.explodedBlockPermutation.type.id;
-  if (TWO_HIGH.has(t) && e.explodedBlockPermutation.getState("nookworks:half") !== "upper") e.dimension.spawnItem(new ItemStack(t, 1), e.block.center());
+
+// ---- Salt eaten raw (Java RawFoods; made food by tools/convert_items.py): one lick in four turns the stomach
+world.afterEvents.itemCompleteUse.subscribe((e) => {
+  if (e.itemStack?.typeId === "nookworks:salt" && Math.random() < 0.25) e.source?.addEffect("nausea", 100, { amplifier: 0 });
 });
 
 // ---- door: two blocks, opened together
@@ -98,14 +104,14 @@ onBlock(`${W}_button`, {
 
 function press(block, ticks) {
   setStates(block, { powered: true });
-  sound(block, "click_on.wooden_button");
+  sound(block, "random.wood_click"); // Bedrock's wooden button click (no click_on.wooden_button sound)
   const dim = block.dimension, pos = block.location, t = block.typeId;
   // a redstone pulse: a powered block put in for the press's length, taken out after
   later(ticks, () => {
     const b = blockAt(dim, pos);
     if (b?.typeId === t) {
       setStates(b, { powered: false });
-      dim.playSound("click_off.wooden_button", pos);
+      dim.playSound("random.wood_click", pos, { pitch: 0.5 });
     }
   });
 }

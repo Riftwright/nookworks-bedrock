@@ -1,3 +1,5 @@
+
+=====================================================================
 # Nookworks (Java/NeoForge) behaviour spec, for the Bedrock port
 
 ## 0. Shared rules

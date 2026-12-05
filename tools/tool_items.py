@@ -18,6 +18,17 @@ ARMOR = {"helmet": ("slot.armor.head", 4, "head"), "chestplate": ("slot.armor.ch
 VELARIUM_DEFENCE = {"helmet": 4, "chestplate": 9, "leggings": 7, "boots": 4}
 
 def components(iid):
+    if iid in ("magnet", "advanced_magnet"):   # an 8-tick cooldown on the switch (tools.md M1)
+        return {"minecraft:cooldown": {"category": "nookworks.magnet", "duration": 0.4}}
+    if iid == "wool_shears":   # Fine Shears (tools.md S1/S6): vanilla shears' speeds and enchantments, repaired with brass
+        wool = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
+                "purple", "blue", "brown", "green", "red", "black"]
+        return {"minecraft:enchantable": {"slot": "shears", "value": 10},
+                "minecraft:repairable": {"repair_items": [{"items": ["nookworks:brass_ingot"], "repair_amount": 80}]},
+                "minecraft:digger": {"use_efficiency": True, "destroy_speeds": [
+                    {"block": {"tags": "q.any_tag('minecraft:leaves')"}, "speed": 15}, {"block": "minecraft:web", "speed": 15},
+                    {"block": "minecraft:vine", "speed": 2}, {"block": "minecraft:glow_lichen", "speed": 2}] +
+                    [{"block": f"minecraft:{c}_wool", "speed": 5} for c in wool]}}
     for kind in BASE_DAMAGE:
         if iid.endswith("_" + kind):
             mat = iid[: -len(kind) - 1]
@@ -55,6 +66,29 @@ def components(iid):
                 "minecraft:tags": {"tags": ["minecraft:is_armor", "minecraft:netherite_tier"]},
             }
     return None
+
+def extra_items(items):
+    """Bedrock-only items, hidden from the menu: a switched-on magnet (glint; Bedrock's glint is per item id) and
+    each hammer with the Earthmover enchantment (Bedrock items take no custom enchantments: the hammer becomes
+    <hammer>_earthmover, which also digs what a shovel or axe does). Copies of the item's own components."""
+    out = {}
+    for iid in ("magnet", "advanced_magnet"):
+        c = items.get(iid, {}).get("components")
+        if c:
+            out[iid + "_on"] = {**c, "minecraft:glint": True}
+    for iid, it in items.items():
+        c = it.get("components")
+        if not c or not iid.endswith("_hammer") or iid[: -len("_hammer")] not in MATERIALS:
+            continue
+        e = {**c, "minecraft:glint": True}
+        dig = dict(c["minecraft:digger"])
+        speed = dig["destroy_speeds"][0]["speed"]
+        dig["destroy_speeds"] = dig["destroy_speeds"] + [
+            {"block": {"tags": f"q.any_tag('{DIG_TAG[k]}')"}, "speed": speed} for k in ("shovel", "axe")]
+        e["minecraft:digger"] = dig
+        e["minecraft:tags"] = {"tags": c["minecraft:tags"]["tags"] + ["nookworks:earthmover"]}
+        out[iid + "_earthmover"] = e
+    return out
 
 def attachables():
     """RP attachables for the Velarium armour (vanilla armour geometry by id, our own texture)."""

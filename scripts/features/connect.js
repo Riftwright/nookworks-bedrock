@@ -17,12 +17,18 @@ export function connects(names, fn, dirs = ["north", "east", "south", "west"], r
   }
 }
 
+/** (block, dir, value) => value to use instead, or undefined: sides set by hand (the Wrench, features/wrench.js). */
+export const sideOverrides = [];
+
 export function refresh(block) {
   if (!block) return;
   const c = connectors.get(block.typeId);
   if (c) {
     const st = {};
-    for (const d of c.dirs) st[d] = c.fn(block, d, blockAt(block.dimension, add(block.location, DIRS[d])));
+    for (const d of c.dirs) {
+      st[d] = c.fn(block, d, blockAt(block.dimension, add(block.location, DIRS[d])));
+      for (const o of sideOverrides) st[d] = o(block, d, st[d]) ?? st[d];
+    }
     setStates(block, st);
   }
   const r = reshapers.get(block.typeId);

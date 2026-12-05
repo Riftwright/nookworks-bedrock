@@ -49,6 +49,8 @@ electrolytic_cell
 end_sprout
 experience_tank
 filament_bulb
+frying_pan
+gas_lamp
 generator
 glazed_flower_pot
 glazed_potted_acacia_sapling
@@ -95,6 +97,7 @@ gold_storage_barrel
 grill
 hand_quern
 hook
+horizontal_item_warp_receiver
 if_mirror
 iron_pot
 iron_storage_barrel
@@ -102,7 +105,9 @@ item_sorter
 jungle_bench
 jungle_chair
 jungle_stool
+kitchen_tap
 laser
+machine_bell
 mangrove_bench
 mangrove_chair
 mangrove_stool
@@ -125,6 +130,7 @@ pale_oak_stool
 pebbles
 placed_books
 placed_bottles
+placed_bowls
 planter
 plate
 poplar_bench
@@ -154,18 +160,9 @@ sunflower_crop
 thin_rope
 trading_counter
 trash_can
-unlit_copper_lantern
-unlit_exposed_copper_lantern
-unlit_lantern
-unlit_oxidized_copper_lantern
-unlit_soul_lantern
-unlit_waxed_copper_lantern
-unlit_waxed_exposed_copper_lantern
-unlit_waxed_oxidized_copper_lantern
-unlit_waxed_weathered_copper_lantern
-unlit_weathered_copper_lantern
 valve
 velarium_storage_barrel
+ventilation_fan
 wall_sconce
 warp_anchor
 warped_bench

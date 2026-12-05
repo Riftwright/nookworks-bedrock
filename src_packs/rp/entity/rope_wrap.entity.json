@@ -1,0 +1,20 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "nookworks:rope_wrap",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/nookworks/block/rope"
+      },
+      "geometry": {
+        "default": "geometry.nookworks.rope_wrap"
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ]
+    }
+  }
+}

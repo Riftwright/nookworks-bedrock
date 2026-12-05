@@ -50,11 +50,17 @@ export function onAnyPlace(fn) {
 export const worldVersion = () => version;
 export const bump = () => version++;
 
+/** Blocks that are no blocks for now (a tied load: features/tied_loads.js): they don't tick, and no pipe, cable or
+ * machine reaches them (lib/fluids.js, lib/energy.js, lib/inv.js ask). */
+const sleepers = [];
+export const onAsleep = (fn) => sleepers.push(fn);
+export const isAsleep = (block) => !!block && sleepers.length > 0 && sleepers.some((f) => f(block));
+
 system.beforeEvents.startup.subscribe((ev) => {
   ev.blockComponentRegistry.registerCustomComponent("nookworks:ticking", {
     onTick: safe((e) => {
       const h = handlers.get(e.block.typeId);
-      if (h?.tick) h.tick({ block: e.block, dim: e.dimension });
+      if (h?.tick && !isAsleep(e.block)) h.tick({ block: e.block, dim: e.dimension });
     }, "tick"),
   });
   ev.blockComponentRegistry.registerCustomComponent("nookworks:interactive", {
@@ -66,7 +72,7 @@ system.beforeEvents.startup.subscribe((ev) => {
   ev.blockComponentRegistry.registerCustomComponent("nookworks:behavior", {
     onRandomTick: safe((e) => {
       const h = handlers.get(e.block.typeId);
-      if (h?.randomTick) h.randomTick({ block: e.block, dim: e.dimension });
+      if (h?.randomTick && !isAsleep(e.block)) h.randomTick({ block: e.block, dim: e.dimension });
     }, "randomTick"),
     onPlace: safe((e) => {
       version++;

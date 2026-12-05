@@ -87,6 +87,15 @@ def run(cmds, keep=False, timeout=600):
         p.kill()
     (ROOT / ".cache").mkdir(exist_ok=True)
     (ROOT / ".cache/bds_last.log").write_text("\n".join(lines), encoding="utf8")
+    # the blocks whose scripts take a tap (test "interactive_list"): tools/interactive_blocks.txt, read by the converter
+    for l in lines:
+        m = re.search(r"\[nookworks-test\] INTERACTIVE (.*)$", l)
+        if m:
+            f = ROOT / "tools/interactive_blocks.txt"
+            new = "\n".join(sorted(m.group(1).split())) + "\n"
+            if f.read_text() != new:
+                f.write_text(new)
+                print("tools/interactive_blocks.txt changed: run tools/convert.py again")
     fails = [l for l in lines if "[nookworks-test] FAIL" in l]
     passes = [l for l in lines if "[nookworks-test] PASS" in l]
     print(f"\n{len(passes)} passed, {len(fails)} failed (full log .cache/bds_last.log)")

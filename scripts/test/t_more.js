@@ -112,11 +112,12 @@ test("recycler_iron_sword", async (t) => {
 });
 
 test("drive_motor_cranks_quern", async (t) => {
-  const m = t.set(0, 1, 0, "nookworks:motor", { "minecraft:facing_direction": "east" });
-  const q = t.set(1, 1, 0, "nookworks:hand_quern");
+  // the quern's stone turns on an upright spindle: driven from above (Java's drivenFrom)
+  const m = t.set(0, 2, 0, "nookworks:motor", { "minecraft:facing_direction": "down" });
+  const q = t.set(0, 1, 0, "nookworks:hand_quern");
   machines.get("nookworks:motor").data(m).fe = 10000;
   acceptors.get("nookworks:hand_quern")(q, { id: "minecraft:wheat", n: 1 });
-  t.tick(0, 1, 0, 3);
+  t.tick(0, 2, 0, 3);
   t.eq(data(q).slots[1]?.id, "nookworks:flour");
 });
 
@@ -153,13 +154,27 @@ test("barter_needs_piglin", async (t) => {
 });
 
 test("loot_crops_by_age", async (t) => {
-  const { roll } = await import("../lib/loot.js");
-  const { DATA } = await import("../generated/data.js");
-  const count = (states) => roll(DATA.blockLoot.onions, { states }).filter((o) => o.id === "nookworks:onion").reduce((s, o) => s + o.n, 0);
-  let young = 0, ripe = 0;
-  for (let i = 0; i < 20; i++) {
-    young += count({ age: 0 });
-    ripe += count({ age: 7 });
-  }
-  t.check(young === 20 && ripe > 40, `onions: young ${young} (want 20), ripe ${ripe} (want >40)`);
+  // the real drop of an onion crop broken as a player's mining breaks it: the plain onion from Bedrock's own table
+  // (behaviors.NATIVE_LOOT: a crop popped off its ground keeps it) and a ripe one's extra, rolled by drops.js from the
+  // rest of Java's table (pool 1 one onion; pool 2 binomial 3 x 0.5714 at age 7)
+  const { breakByPlayer } = await import("../lib/blocks.js");
+  const { sleep } = await import("./runner.js");
+  const n = 12, rows = [[2, 0], [12, 7]]; // [z, age]
+  for (const [z, age] of rows)
+    for (let x = 0; x < n; x++) {
+      t.set(x, 0, z, "minecraft:farmland");
+      t.set(x, 1, z, "nookworks:onions", { "nookworks:age": age });
+    }
+  for (const [z] of rows) for (let x = 0; x < n; x++) breakByPlayer(t.block(x, 1, z), undefined);
+  await sleep(5);
+  const onions = (z) => {
+    let c = 0;
+    for (const e of t.dim.getEntities({ type: "minecraft:item", location: t.at(n / 2, 1, z), maxDistance: 12 })) {
+      const s = e.getComponent("minecraft:item")?.itemStack;
+      if (s?.typeId === "nookworks:onion" && Math.abs(e.location.z - t.at(0, 0, z).z - 0.5) < 3) c += s.amount;
+    }
+    return c;
+  };
+  const young = onions(2), ripe = onions(12);
+  t.check(young === n && ripe > 2 * n, `onions: young ${young} (want ${n}), ripe ${ripe} (want >${2 * n})`);
 });

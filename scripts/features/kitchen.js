@@ -1,360 +1,428 @@
-// Kitchen (docs/java_spec.md §6): Iron Pot, Grill, Nukadoko, Wooden Tray, Plate, and the hand machines worked by a
-// handle (empty-hand click = one turn, or a Motor).
-import { world, system, ItemStack } from "@minecraft/server";
-import { onBlock, TICK } from "../lib/blocks.js";
-import { defineMachine, putOut, spaceFor, fits } from "../lib/machine.js";
+// Kitchen (docs/spec/kitchen.md): the Nukadoko, the hand machines worked by a handle (Hand Quern, Noodle Maker, Rice
+// Polisher: an empty-hand click is a turn, or a Motor's) and the Oil Press. The pots, pans, Grill and Electric Stove are
+// in kitchen_pot.js, plates, trays and bowls set down in kitchen_serve.js, the Kitchen Tap in kitchen_tap.js.
+import { world, system } from "@minecraft/server";
+import { onBlock } from "../lib/blocks.js";
+import { defineMachine, putOut, itemText } from "../lib/machine.js";
 import * as store from "../lib/store.js";
-import { packItem, unpackItem, sameItem } from "../lib/store.js";
-import { dropSlots, takeFromSlot, deliverBelow, acceptors } from "../lib/inv.js";
-import { DIRS, add, blockAt, held, setHeld, give, consumeHeld, isCreative, state, setStates, tr, actionbar, facing, safe } from "../lib/util.js";
+import { packItem, sameItem, maxStack } from "../lib/store.js";
+import { dropSlots, takeFromSlot, deliverBelow, handOut, acceptors, pullFromHoppers } from "../lib/inv.js";
+import { held, setHeld, isCreative, setStates, tr, actionbar, facing } from "../lib/util.js";
 import { DATA } from "../generated/data.js";
-import { matches, dataMapLookup, bedrockId } from "../lib/ids.js";
-import { FILLED, filledOf, fill, drain, pushFluid } from "../lib/fluids.js";
-import { itemText } from "../lib/machine.js";
+import { dataMapLookup, bedrockId, tagItems } from "../lib/ids.js";
+import { fill, pushFluid, pourByHand } from "../lib/fluids.js";
+import { play, vary } from "../lib/sound.js";
+import { say, refuse, vanilla, givePacked } from "./kitchen_util.js";
+import { hopperBelow } from "./kitchen_pot.js";
+import "./kitchen_serve.js";
+import "./kitchen_tap.js";
 
 const dm = (n) => DATA.dataMaps[`item/${n}`];
-const POT_RECIPES = Object.entries(DATA.machineRecipes).filter(([k]) => k.startsWith("pot_")).map(([, r]) => r);
-const HEATS = /^minecraft:(fire|soul_fire|magma|lava|lit_furnace|lit_smoker|lit_blast_furnace|campfire|soul_campfire)$/;
+const now = () => world.getAbsoluteTime();
 
-function heated(block) {
-  const b = blockAt(block.dimension, add(block.location, DIRS.down));
-  if (!b) return false;
-  if (b.typeId === "minecraft:campfire" || b.typeId === "minecraft:soul_campfire") {
-    try {
-      return !b.permutation.getState("extinguished");
-    } catch {
-      return true;
+// ---- Nukadoko: four things buried in the bran, each pickling for its time (12,000 t) of game time, also while away
+export const NUKA_SLOTS = 4;
+const pickling = (id) => (id ? dataMapLookup(dm("pickling"), id) : null);
+const pickleTime = (v) => v?.time ?? 12000;
+export function nukaData(block) {
+  const d = store.get(block, () => ({ slots: new Array(NUKA_SLOTS).fill(null), age: new Array(NUKA_SLOTS).fill(0), ticked: 0 }));
+  if (d.items) {
+    // 1.0.3: buried at a time, taken out as the pickle once that time had passed
+    const t = now();
+    d.slots = new Array(NUKA_SLOTS).fill(null);
+    d.age = new Array(NUKA_SLOTS).fill(0);
+    d.items.slice(0, NUKA_SLOTS).forEach((it, i) => {
+      const v = pickling(it.id);
+      const age = Math.max(0, t - (it.at ?? t));
+      if (v && age >= pickleTime(v)) d.slots[i] = { id: bedrockId(v.result), n: 1 };
+      else {
+        d.slots[i] = { id: it.id, n: 1 };
+        d.age[i] = Math.min(pickleTime(v), age);
+      }
+    });
+    delete d.items;
+    d.ticked = t;
+  }
+  d.slots ??= new Array(NUKA_SLOTS).fill(null);
+  d.age ??= new Array(NUKA_SLOTS).fill(0);
+  d.ticked ??= 0;
+  return d;
+}
+/** Java's serverTick: each pickling one ages by the ticks passed (more than one after time away), and at its time
+ * becomes its pickle. Whether any became one. */
+export function stepNuka(d, t) {
+  const passed = d.ticked ? Math.max(1, t - d.ticked) : 1;
+  d.ticked = t;
+  let done = false;
+  for (let i = 0; i < NUKA_SLOTS; i++) {
+    const v = pickling(d.slots[i]?.id);
+    if (!v) continue;
+    d.age[i] = Math.min(pickleTime(v), (d.age[i] ?? 0) + passed);
+    if (d.age[i] >= pickleTime(v)) {
+      d.slots[i] = { id: bedrockId(v.result), n: 1 };
+      d.age[i] = 0;
+      done = true;
     }
   }
-  if (HEATS.test(b.typeId)) return true;
-  if (b.typeId === "nookworks:generator") return !!state(b, "lit");
-  if (b.typeId === "nookworks:grill" || b.typeId === "minecraft:hopper") return heated(b);
+  return done;
+}
+/** One buried in the first empty place; false when it pickles to nothing or the tub is full. */
+export function bury(d, p) {
+  if (!pickling(p.id)) return false;
+  for (let i = 0; i < NUKA_SLOTS; i++) {
+    if (d.slots[i]) continue;
+    d.slots[i] = { ...p, n: 1 };
+    d.age[i] = 0;
+    return true;
+  }
   return false;
 }
-
-// ---- Iron Pot
-function potData(block) {
-  return store.get(block, () => ({ items: [], liquid: null, mb: 0, dish: null, cook: 0, settle: 0 }));
-}
-function potRecipe(d) {
-  for (const r of POT_RECIPES) {
-    if (r.liquid !== d.liquid || d.mb < r.amount) continue;
-    const need = r.ingredients.map((i) => ({ ing: i.ingredient, n: i.count ?? 1 }));
-    const have = d.items.map((p) => ({ ...p }));
-    let ok = true;
-    for (const nd of need) {
-      let left = nd.n;
-      for (const h of have) {
-        if (left && h.n > 0 && matches(nd.ing, h.id)) {
-          const k = Math.min(left, h.n);
-          h.n -= k;
-          left -= k;
-        }
-      }
-      if (left) ok = false;
-    }
-    if (ok && have.every((h) => h.n === 0)) return r;
+/** Every pickled one (all of them, pickled or not, with `all`). */
+export function digOut(d, all) {
+  const out = [];
+  for (let i = 0; i < NUKA_SLOTS; i++) {
+    const s = d.slots[i];
+    if (!s || (!all && pickling(s.id))) continue;
+    out.push(s);
+    d.slots[i] = null;
+    d.age[i] = 0;
   }
-  return null;
+  return out;
 }
-function acceptsIngredient(d, id) {
-  return POT_RECIPES.some((r) => r.ingredients.some((i) => matches(i.ingredient, id)));
+/** Alike ones grouped ("4× Carrot (about 9 min to go)"), joined as a list. */
+export function describeNuka(d) {
+  const counts = new Map();
+  const parts = new Map();
+  for (let i = 0; i < NUKA_SLOTS; i++) {
+    const s = d.slots[i];
+    if (!s) continue;
+    const v = pickling(s.id);
+    const minutes = v ? Math.max(1, Math.floor((pickleTime(v) - (d.age[i] ?? 0) + 1199) / 1200)) : -1;
+    const key = `${s.id}/${minutes}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (!parts.has(key))
+      parts.set(key, v ? tr("nookworks.nukadoko.pickling", itemText(s.id), minutes) : tr("nookworks.nukadoko.ready", itemText(s.id)));
+  }
+  if (!counts.size) return tr("nookworks.nukadoko.empty");
+  const raw = [];
+  for (const [key, n] of counts) {
+    if (raw.length) raw.push(tr("nookworks.list.separator"));
+    if (n > 1) raw.push({ text: `${n}× ` });
+    raw.push(parts.get(key));
+  }
+  return { rawtext: raw };
 }
 
-onBlock("iron_pot", {
-  interact: ({ block, player }) => {
-    const d = potData(block);
-    const h = held(player);
-    // liquids
-    const f = h && FILLED[h.typeId];
-    if (f && (f[0] === "water" || f[0] === "vegetable_oil")) {
-      const liq = f[0] === "water" ? "water" : "oil";
-      if ((d.liquid && d.liquid !== liq) || d.mb + f[1] > 1000) return actionbar(player, tr("nookworks.bedrock.not_accepted"));
-      d.liquid = liq;
-      d.mb += f[1];
-      if (!isCreative(player)) {
-        if (h.amount > 1) {
-          h.amount--;
-          setHeld(player, h);
-          give(player, new ItemStack(f[2], 1));
-        } else setHeld(player, new ItemStack(f[2], 1));
-      }
-      setStates(block, { liquid: liq });
-      d.settle = 40;
-      store.save(block);
-      return;
-    }
-    if (h && (h.typeId === "minecraft:bucket" || h.typeId === "minecraft:glass_bottle") && d.liquid && !d.dish) {
-      const got = filledOf(h.typeId, d.liquid === "oil" ? "vegetable_oil" : "water");
-      if (got && d.mb >= got[1]) {
-        d.mb -= got[1];
-        if (!d.mb) d.liquid = null;
-        consumeHeld(player);
-        give(player, new ItemStack(got[0], 1));
-        setStates(block, { liquid: d.liquid ?? "empty" });
-        store.save(block);
-        return;
-      }
-    }
-    // a ready dish: an empty hand (or a bowl) takes a serving
-    if (d.dish) {
-      const needs = d.dish.container;
-      if (needs && h?.typeId !== needs) {
-        if (!h && !player.isSneaking) actionbar(player, { rawtext: [tr("nookworks.bedrock.pot_needs"), { text: " " }, itemText(needs)] });
-        return;
-      }
-      if (needs) consumeHeld(player);
-      give(player, new ItemStack(d.dish.id, 1));
-      d.dish.n--;
-      if (d.dish.n <= 0) d.dish = null;
-      store.save(block);
-      return;
-    }
-    if (h && !player.isSneaking && acceptsIngredient(d, h.typeId) && d.items.reduce((s, p) => s + p.n, 0) < 8 * 64) {
-      const p = packItem(h);
-      p.n = 1;
-      const e = d.items.find((x) => sameItem(x, p));
-      if (e) e.n++;
-      else if (d.items.length < 8) d.items.push(p);
-      else return;
-      consumeHeld(player);
-      if (h.typeId === "minecraft:milk_bucket") give(player, new ItemStack("minecraft:bucket", 1));
-      d.settle = 40;
-      d.cook = 0;
-      store.save(block);
-      return;
-    }
-    if (!h && player.isSneaking && d.items.length) {
-      give(player, unpackItem(d.items.pop()));
-      d.cook = 0;
-      store.save(block);
-      return;
-    }
-    if (h && !acceptsIngredient(d, h.typeId)) return actionbar(player, tr("nookworks.bedrock.not_accepted"));
-    // show the contents
-    const parts = [];
-    for (const p of d.items) parts.push(itemText(p.id), { text: ` x${p.n}  ` });
-    parts.push({ text: d.liquid ? `§3${d.liquid === "oil" ? "🛢" : "💧"} ${d.mb} mB` : "" });
-    actionbar(player, { rawtext: parts.length ? parts : [tr("nookworks.bedrock.empty")] });
-  },
-  tick: ({ block }) => {
-    const d = potData(block);
-    const hot = heated(block);
-    setStates(block, { on_grill: blockAt(block.dimension, add(block.location, DIRS.down))?.typeId === "minecraft:campfire" });
-    if (d.dish || !d.items.length) return;
-    if (d.settle > 0) {
-      d.settle -= TICK;
-      return;
-    }
-    const r = potRecipe(d);
-    if (!r || !hot) {
-      d.cook = 0;
-      return;
-    }
-    d.cook += TICK;
-    if (d.cook >= r.time) {
-      d.cook = 0;
-      d.items = [];
-      d.mb -= r.amount;
-      if (d.mb <= 0) {
-        d.mb = 0;
-        d.liquid = null;
-      }
-      setStates(block, { liquid: d.liquid ?? "empty" });
-      d.dish = { id: bedrockId(r.result.id), n: r.result.count ?? 1, container: r.container ? bedrockId(r.container) : null };
-      block.dimension.playSound("random.fizz", block.location, { volume: 0.5 });
-    }
-    store.save(block);
-  },
-  broken: ({ block, dim }) => {
-    const d = store.getKey(store.keyOf(block));
-    if (!d) return;
-    dropSlots(dim, block.location, d.items);
-    if (d.dish) dropSlots(dim, block.location, [{ id: d.dish.id, n: d.dish.n }]);
-  },
-});
-
-// ---- Grill: 4 places, cooks what a campfire cooks, in a campfire's time (600 t)
-onBlock("grill", {
-  interact: ({ block, player }) => {
-    const d = store.get(block, () => ({ items: [] }));
-    const h = held(player);
-    if (h && DATA.campfire[h.typeId] && d.items.length < 4) {
-      d.items.push({ id: h.typeId, t: 0 });
-      consumeHeld(player);
-    } else if (!h && d.items.length) {
-      const take = player.isSneaking ? d.items.splice(0) : [d.items.sort((a, b) => (b.done ? 1 : 0) - (a.done ? 1 : 0)).shift()];
-      for (const it of take) give(player, new ItemStack(it.done ? DATA.campfire[it.id][0] : it.id, 1));
-    }
-    store.save(block);
-  },
-  tick: ({ block }) => {
-    const d = store.get(block);
-    const b = blockAt(block.dimension, add(block.location, DIRS.down));
-    setStates(block, { over_fire: !!b && /campfire/.test(b.typeId) });
-    if (!d?.items.length) return;
-    const hot = heated(block);
-    for (const it of d.items) {
-      if (it.done) continue;
-      it.t = hot ? it.t + TICK : 0;
-      if (it.t >= (DATA.campfire[it.id]?.[1] ?? 600)) it.done = true;
-    }
-    store.save(block);
-  },
-  broken: ({ block, dim }) => {
-    const d = store.getKey(store.keyOf(block));
-    for (const it of d?.items ?? []) dropSlots(dim, block.location, [{ id: it.done ? DATA.campfire[it.id][0] : it.id, n: 1 }]);
-  },
-});
-
-// ---- Nukadoko: 4 slots, carrot/beetroot pickle over 12,000 t of game time (it goes on while unloaded)
 onBlock("nukadoko", {
   interact: ({ block, player }) => {
-    const d = store.get(block, () => ({ items: [] }));
+    const d = nukaData(block);
     const h = held(player);
-    const v = h && dataMapLookup(dm("pickling"), h.typeId);
-    if (v && d.items.length < 4) {
-      d.items.push({ id: h.typeId, at: worldTime(), time: v.time, result: bedrockId(v.result) });
-      consumeHeld(player);
-    } else if (!h) {
-      const now = worldTime();
-      const ready = d.items.filter((i) => now - i.at >= i.time);
-      const take = player.isSneaking ? ready : ready.slice(0, 1);
-      for (const t of take) {
-        give(player, new ItemStack(t.result, 1));
-        d.items.splice(d.items.indexOf(t), 1);
+    if (h) {
+      if (!pickling(h.typeId)) return;
+      if (!bury(d, packItem(h))) return refuse(player, "message.nookworks.nukadoko.full");
+      if (!isCreative(player)) {
+        if (h.amount > 1) {
+          h.amount -= 1;
+          setHeld(player, h);
+        } else setHeld(player, undefined);
       }
-      if (!take.length && d.items.length)
-        actionbar(player, { rawtext: [tr("nookworks.bedrock.pickling", Math.ceil((d.items[0].time - (now - d.items[0].at)) / 1200))] });
+      vanilla(block, "block.mud.place", 0.6, 1.2);
+      store.save(block);
+      return;
     }
+    const out = digOut(d, player.isSneaking);
+    if (!out.length) return actionbar(player, describeNuka(d));
+    for (const p of out) givePacked(player, p); // into the inventory as Java's add: the hand may take them
+    vanilla(block, "block.mud.break", 0.6, 1.2);
+    store.save(block);
+  },
+  tick: ({ block }) => {
+    const d = nukaData(block);
+    stepNuka(d, now());
+    pullFromHoppers(block, (p) => (bury(d, p) ? 1 : 0), 1);
+    // a hopper under it takes the pickled ones
+    if (hopperBelow(block))
+      for (let i = 0; i < NUKA_SLOTS; i++) {
+        const s = d.slots[i];
+        if (!s || pickling(s.id)) continue;
+        if (deliverBelow(block, s, { noDrop: true }) === 0) {
+          d.slots[i] = null;
+          d.age[i] = 0;
+        }
+        break;
+      }
     store.save(block);
   },
   broken: ({ block, dim }) => {
     const d = store.getKey(store.keyOf(block));
-    for (const it of d?.items ?? []) dropSlots(dim, block.location, [{ id: it.id, n: 1 }]);
+    dropSlots(dim, block.location, d?.slots ?? (d?.items ?? []).map((it) => ({ id: it.id, n: 1 })));
   },
 });
-function worldTime() {
-  return world.getAbsoluteTime();
-}
+acceptors.set("nookworks:nukadoko", (block, p) => {
+  const d = nukaData(block);
+  let left = p.n;
+  while (left > 0 && bury(d, p)) left--;
+  if (left !== p.n) store.save(block);
+  return left;
+});
 
-// ---- Wooden Tray (4 foods; bread dough rises in 3,600 t) and Plate (one food)
-const TRAYABLE = new Set(["nookworks:bread_dough", "nookworks:risen_dough", "nookworks:udon_dough", "nookworks:raw_udon",
-  "nookworks:pancake_batter", "minecraft:cake"]);
-const isFood = (s) => !!s.getComponent("minecraft:food") || TRAYABLE.has(s.typeId);
-function holder(name, size) {
-  onBlock(name, {
-    interact: ({ block, player }) => {
-      const d = store.get(block, () => ({ items: [] }));
-      const h = held(player);
-      if (h && isFood(h) && d.items.length < size) {
-        d.items.push({ id: h.typeId, at: worldTime() });
-        consumeHeld(player);
-      } else if (!h && d.items.length) {
-        const take = player.isSneaking ? d.items.splice(0) : [d.items.pop()];
-        for (const t of take) give(player, new ItemStack(t.id, 1));
-      }
-      store.save(block);
-    },
-    tick: ({ block }) => {
-      const d = store.get(block);
-      for (const it of d?.items ?? [])
-        if (it.id === "nookworks:bread_dough" && worldTime() - it.at >= 3600) {
-          it.id = "nookworks:risen_dough";
-          store.save(block);
-        }
-    },
-    broken: ({ block, dim }) => {
-      const d = store.getKey(store.keyOf(block));
-      for (const it of d?.items ?? []) dropSlots(dim, block.location, [{ id: it.id, n: 1 }]);
-    },
-  });
-}
-holder("wooden_tray", 4);
-holder("plate", 1);
-
-// ---- hand machines: input -> output after N turns
-function handMachine(name, recipe, extraOut) {
-  return defineMachine(name, {
-    slots: extraOut ? 3 : 2, inputs: [0], outputs: extraOut ? [1, 2] : [1], hopperIn: true,
-    claimsEmpty: (player) => !player.isSneaking, noForm: true, // an empty hand turns the handle; sneaking opens the screen
-    accepts: (d, p) => !!recipe(p.id),
-    lines: ({ d }) => [tr("nookworks.bedrock.turns", d.progress ?? 0)],
-    interact({ block, player, d }) {
-      if (held(player)) return false;
-      if (player.isSneaking) return false;
-      crank(block, d);
-      return true;
-    },
-    crank: (block, d) => crank(block, d),
-  });
-  function crank(block, d) {
-    const s = d.slots[0];
-    const r = s && recipe(s.id);
-    if (!r) return false;
-    if (!fits(d, 1, [{ id: r.id, n: r.n }]) || (r.extra && !fits(d, 2, [{ id: "nookworks:rice_bran", n: 1 }]))) return false;
-    d.progress = (d.progress ?? 0) + 1;
-    block.dimension.playSound("block.grindstone.use", block.location, { volume: 0.5 });
-    if (d.progress >= r.turns) {
-      d.progress = 0;
-      takeFromSlot(d.slots, 0, 1);
-      putOut(d, 1, { id: r.id, n: r.n });
-      r.extra?.(d);
-    }
-    store.save(block);
-    return true;
+// ---- hand machines: what goes in is worked by turns of the handle (an empty-hand click, or a Motor), no screen
+/** Worn, enchanted or named: kept, not fed to a machine (Java's MachineBlock.isGear). */
+function isGear(h) {
+  try {
+    if (h.nameTag || h.getComponent("minecraft:durability")) return true;
+    return (h.getComponent("minecraft:enchantable")?.getEnchantments().length ?? 0) > 0;
+  } catch {
+    return false;
   }
 }
-const mill = (map) => (id) => {
-  const v = dataMapLookup(dm(map), id);
-  return v && { id: bedrockId(v.result), n: v.count ?? 1, turns: v.turns ?? 1 };
+const packedGear = (p) => !!(p.name || p.ench || p.dmg);
+const handWork = (map) => (id) => {
+  const v = id && dataMapLookup(dm(map), id);
+  return v ? { id: bedrockId(v.result), n: v.count ?? 1, turns: Math.max(1, Math.min(64, v.turns ?? 3)) } : null;
 };
-handMachine("hand_quern", mill("milling"));
-handMachine("noodle_maker", mill("noodle_making"));
-handMachine("rice_polisher", (id) => matches("#c:crops/rice", id) || id === "nookworks:brown_rice"
-  ? { id: "nookworks:white_rice", n: 1, turns: 3, extra: (d) => {
-      d.bran = (d.bran ?? 0) + 1;
-      if (d.bran >= 4) {
-        d.bran = 0;
-        putOut(d, 2, { id: "nookworks:rice_bran", n: 1 });
-      }
-    } }
-  : null, true);
+const RICE = tagItems("c:crops/rice");
+const WHITE_RICE = "nookworks:white_rice";
+const BRAN = "nookworks:rice_bran";
+const canPolish = (id) => !!id && (id === "nookworks:brown_rice" || RICE.has(id)) && id !== WHITE_RICE;
+const polish = (id) => (canPolish(id) ? { id: WHITE_RICE, n: 1, turns: 3 } : null);
+const lastSound = new Map(); // block key -> tick of its last turn sound
+/** Java's MachineBlock.useItemOn for a machine worked by hand: the whole held stack into the input (merged with the
+ * same; in creative a copy), or "will not take". */
+function putIn(block, player, d, h) {
+  const p = packItem(h);
+  const cur = d.slots[0];
+  if (cur && (!sameItem(cur, p) || cur.n >= maxStack(cur.id))) return say(player, "message.nookworks.machine.will_not_take");
+  const move = cur ? Math.min(p.n, maxStack(cur.id) - cur.n) : p.n;
+  d.slots[0] = cur ? { ...cur, n: cur.n + move } : { ...p, n: move };
+  if (!isCreative(player)) {
+    if (h.amount > move) {
+      h.amount -= move;
+      setHeld(player, h);
+    } else setHeld(player, undefined);
+  }
+  vanilla(block, "block.itemframe.add_item", 0.6, 1.0);
+}
 
-// ---- Oil Press: seeds -> vegetable oil (4,000 mB tank, runs off into pipes) and oil cakes
+function handMachine(name, { recipe, polisher = false, turnSound, statusKey }) {
+  const outs = polisher ? [1, 2] : [1];
+  const migrate = (d) => {
+    // 1.0.3 counted turns as progress, grains as bran
+    if (d.turns === undefined) d.turns = d.progress ?? 0;
+    if (polisher && d.grains === undefined) d.grains = d.bran ?? 0;
+  };
+  const room = (d, r) => {
+    if (polisher) return (d.slots[1]?.n ?? 0) < maxStack(WHITE_RICE) && (d.slots[2]?.n ?? 0) < maxStack(BRAN);
+    const out = d.slots[1];
+    return !out || (sameItem(out, { id: r.id }) && out.n + r.n <= maxStack(r.id));
+  };
+  /** One turn (Java's turn): idle with nothing to work, blocked with no room for what it makes. */
+  function turn(block, d) {
+    migrate(d);
+    const r = recipe(d.slots[0]?.id);
+    if (!r) {
+      d.status = "idle";
+      return false;
+    }
+    if (!room(d, r)) {
+      d.status = "output_blocked";
+      return false;
+    }
+    d.status = "running";
+    const k = store.keyOf(block);
+    if (lastSound.get(k) !== system.currentTick) {
+      // one sound a tick, however many turns
+      lastSound.set(k, system.currentTick);
+      turnSound(block);
+    }
+    if (++d.turns >= r.turns) {
+      d.turns = 0;
+      takeFromSlot(d.slots, 0, 1);
+      putOut(d, 1, { id: r.id, n: r.n });
+      if (polisher && ++d.grains >= 4) {
+        d.grains = 0;
+        putOut(d, 2, { id: BRAN, n: 1 });
+      }
+    }
+    return true;
+  }
+  function status(d) {
+    migrate(d);
+    const r = recipe(d.slots[0]?.id);
+    const s = !r ? tr("gui.nookworks.machine.status.idle") : !room(d, r) ? tr("gui.nookworks.machine.status.output_blocked")
+      : tr("nookworks.crank.turns", d.turns, r.turns);
+    return tr(statusKey, d.slots[0]?.n ?? 0, s);
+  }
+  /** Sneaking with an empty hand: everything made; with nothing made, what was put in. */
+  function takeOut(d) {
+    const out = [];
+    for (const i of outs) {
+      if (d.slots[i]) out.push(d.slots[i]);
+      d.slots[i] = null;
+    }
+    if (!out.length && d.slots[0]) {
+      out.push(d.slots[0]);
+      d.slots[0] = null;
+      d.turns = 0;
+    }
+    return out;
+  }
+  return defineMachine(name, {
+    slots: polisher ? 3 : 2, inputs: [0], outputs: outs, hopperIn: true, autoOut: false,
+    // Java 1.11 gives them no screen: every tap is the machine's
+    claimsEmpty: () => true, claimsItem: () => true, noForm: true,
+    accepts: (d, p) => !!recipe(p.id) && !packedGear(p),
+    interact({ block, player, d }) {
+      const h = held(player);
+      if (h) {
+        if (!player.isSneaking && recipe(h.typeId) && !isGear(h)) putIn(block, player, d, h);
+        return true;
+      }
+      if (!player.isSneaking) turn(block, d);
+      else {
+        const out = takeOut(d);
+        if (out.length) {
+          vanilla(block, "block.itemframe.remove_item", 0.6, 1.0);
+          for (const p of out) givePacked(player, p);
+        }
+      }
+      actionbar(player, status(d));
+      return true;
+    },
+    crank: (block, d) => turn(block, d),
+    wantsTurn: (block, d) => {
+      const r = recipe(d.slots[0]?.id);
+      return !!r && room(d, r);
+    },
+    // what it made goes out: into a container below, else one in front, else onto the ground in front (a Motor
+    // stopped by redstone holds it)
+    work({ block, d, holds }) {
+      migrate(d);
+      if (!holds)
+        for (const i of outs) {
+          const p = d.slots[i];
+          if (!p) continue;
+          const left = handOut(block, facing(block), p);
+          d.slots[i] = left > 0 ? { ...p, n: left } : null;
+        }
+      return "idle";
+    },
+  });
+}
+handMachine("hand_quern", {
+  recipe: handWork("milling"), statusKey: "nookworks.machine.hand_quern",
+  turnSound: (block) => play(block, "block.hand_quern.turn", { volume: 0.35, pitch: vary() }),
+});
+handMachine("noodle_maker", {
+  recipe: handWork("noodle_making"), statusKey: "nookworks.machine.noodle_maker",
+  turnSound: (block) => vanilla(block, "hit.wood", 0.35, vary()),
+});
+handMachine("rice_polisher", {
+  recipe: polish, polisher: true, statusKey: "nookworks.machine.rice_polisher",
+  turnSound: (block) => play(block, "block.rice_polisher.turn", { volume: 1.0, pitch: vary() }),
+});
+
+// ---- Oil Press (Java OilPressBlock/Entity): seeds turned by the handle (an empty-hand click, or a Motor) into vegetable
+// oil (a 4,000 mB tray, run off into pipes and cauldrons beside or under it) and now and then an oil cake; no screen
+export const PRESS_TANK = 4000;
+const pressing = (id) => (id ? dataMapLookup(dm("pressing"), id) : null);
+/** The oil the tray shows (Java's oilStep): none, some (under half), plenty. */
+export const oilStep = (n) => (n <= 0 ? 0 : n < PRESS_TANK / 2 ? 1 : 2);
+const showOil = (block, d) => setStates(block, { oil: oilStep(d.tanks.oil.n) });
+/** What holds it up (a machine status), or null when a turn would work (Java's blocked). */
+export function pressBlocked(d) {
+  const v = pressing(d.slots[0]?.id);
+  if (!v) return "idle";
+  if (PRESS_TANK - d.tanks.oil.n < v.oil) return "tank_full";
+  const cake = d.slots[1];
+  return v.cake > 0 && cake && cake.n >= maxStack(cake.id) ? "output_blocked" : null;
+}
+function pressStatus(d) {
+  const b = pressBlocked(d);
+  const s = b ? tr(`gui.nookworks.machine.status.${b}`) : tr("nookworks.crank.turns", d.progress ?? 0, pressing(d.slots[0].id).turns);
+  return tr("nookworks.machine.oil_press", d.tanks.oil.n, PRESS_TANK, s);
+}
+/** One turn of the handle (Java's turn). */
+export function pressTurn(block, d) {
+  const blocked = pressBlocked(d);
+  d.status = blocked ?? "running";
+  if (blocked) return false;
+  const s = d.slots[0];
+  const v = pressing(s.id);
+  if (d.turning !== s.id) {
+    d.progress = 0; // other seeds put on: their turns start over
+    d.turning = s.id;
+  }
+  const k = store.keyOf(block);
+  const t = system.currentTick;
+  if (lastSound.get(k) !== t) {
+    lastSound.set(k, t); // one sound a tick, however many turns
+    play(block, "block.oil_press.turn", { volume: 0.35, pitch: vary() });
+  }
+  d.progress = (d.progress ?? 0) + 1;
+  if (d.progress >= v.turns) {
+    d.progress = 0;
+    takeFromSlot(d.slots, 0, 1);
+    fill(d.tanks.oil, PRESS_TANK, "vegetable_oil", v.oil);
+    if (Math.random() < v.cake) putOut(d, 1, { id: "nookworks:oil_cake", n: 1 });
+    if (lastSound.get(k + "|done") !== t) {
+      lastSound.set(k + "|done", t);
+      vanilla(block, "block.honey_block.slide", 0.6, 0.8);
+    }
+  }
+  showOil(block, d);
+  return true;
+}
+const GLASS_BOTTLE = "minecraft:glass_bottle";
 defineMachine("oil_press", {
   slots: 2, inputs: [0], outputs: [1],
-  tanks: { oil: { cap: 4000, gives: true } },
-  claimsEmpty: (player) => !player.isSneaking,
-  noForm: true,
-  accepts: (d, p) => !!dataMapLookup(dm("pressing"), p.id),
-  lines: ({ d }) => [tr("nookworks.bedrock.turns", d.progress ?? 0)],
+  tanks: { oil: { cap: PRESS_TANK, gives: true } },
+  heldTanks: ["oil"], // broken, its oil goes with its item (Java's held_fluids)
+  // Java 1.11 gives it no screen: every tap is the press's
+  claimsEmpty: () => true, claimsItem: () => true, noForm: true,
+  accepts: (d, p) => !!pressing(p.id),
   interact({ block, player, d, spec }) {
-    if (held(player) || player.isSneaking) return false;
-    spec.crank(block, d);
-    return true;
-  },
-  crank(block, d) {
-    const s = d.slots[0];
-    const v = s && dataMapLookup(dm("pressing"), s.id);
-    if (!v || d.tanks.oil.n + v.oil > 4000) return false;
-    d.progress = (d.progress ?? 0) + 1;
-    block.dimension.playSound("block.grindstone.use", block.location, { volume: 0.5 });
-    if (d.progress >= v.turns) {
-      d.progress = 0;
-      takeFromSlot(d.slots, 0, 1);
-      fill(d.tanks.oil, 4000, "vegetable_oil", v.oil);
-      if (Math.random() < v.cake) putOut(d, 1, { id: "nookworks:oil_cake", n: 1 });
+    const h = held(player);
+    if (h) {
+      if (player.isSneaking) return true;
+      if (h.typeId === GLASS_BOTTLE || h.typeId === "minecraft:bucket") {
+        // a bottle or a bucket drawn off the tray, all or nothing
+        const amount = h.typeId === GLASS_BOTTLE ? 250 : 1000;
+        if (d.tanks.oil.n < amount) refuse(player, "nookworks.oil_press.too_little", d.tanks.oil.n, amount);
+        else if (pourByHand(spec, d, player, h)) showOil(block, d);
+        return true;
+      }
+      if (pressing(h.typeId) && !isGear(h)) putIn(block, player, d, h);
+      return true;
     }
-    setStates(block, { oil: d.tanks.oil.n > 2000 ? 2 : 1 });
-    store.save(block);
+    if (!player.isSneaking) pressTurn(block, d);
+    else if (d.slots[1] || d.slots[0]) {
+      // the cakes, or with none the seeds put in (their turns go with them)
+      const out = d.slots[1] ?? d.slots[0];
+      if (d.slots[1]) d.slots[1] = null;
+      else {
+        d.slots[0] = null;
+        d.progress = 0;
+        d.turning = undefined;
+      }
+      vanilla(block, "block.itemframe.remove_item", 0.6, 1.0);
+      givePacked(player, out);
+    }
+    actionbar(player, pressStatus(d));
     return true;
   },
+  crank: (block, d) => pressTurn(block, d),
+  wantsTurn: (block, d) => !pressBlocked(d),
+  // the cakes go on: into a container under it, else one in front, else out of its front (a Motor stopped by
+  // redstone holds them)
+  deliver: ({ block }, p) => handOut(block, facing(block), p),
   work({ block, d }) {
     if (d.tanks.oil.n > 0) {
-      d.tanks.oil.n -= pushFluid(block, "vegetable_oil", Math.min(d.tanks.oil.n, 250));
+      // Java's push: all it holds, every 10 ticks, beside or under it (so a cauldron fills once it holds a bucket)
+      d.tanks.oil.n -= pushFluid(block, "vegetable_oil", d.tanks.oil.n, { faces: ["north", "east", "south", "west", "down"] });
       if (d.tanks.oil.n <= 0) d.tanks.oil = { f: null, n: 0 };
     }
+    showOil(block, d); // and as pipes, cauldrons and hands took it
     return "idle";
   },
 });

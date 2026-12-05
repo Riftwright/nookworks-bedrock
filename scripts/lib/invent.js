@@ -15,6 +15,7 @@ import { packItem, unpackItem } from "./store.js";
 import { DATA } from "../generated/data.js";
 
 export const invs = new Map(); // block typeId -> spec
+export const tapGuards = []; // (event, block) => true when it took the click
 const FAMILY = "nookworks_inv";
 const ents = new Map(); // block key -> entity id
 
@@ -41,14 +42,17 @@ export function entityOf(block, make = true) {
   }
   const c = { x: block.location.x + 0.5, y: block.location.y, z: block.location.z + 0.5 };
   const want = `nookworks:inv_${spec.size}`;
-  const found = block.dimension
+  const here = block.dimension
     .getEntities({ families: [FAMILY], location: { x: c.x, y: c.y - 0.025, z: c.z }, maxDistance: 0.3 })
-    .find((e) => e.typeId === want && Math.floor(e.location.y + 0.1) === block.location.y);
+    .filter((e) => Math.floor(e.location.y + 0.1) === block.location.y);
+  const found = here.find((e) => e.typeId === want);
   if (found) {
     ents.set(k, found.id);
     return found;
   }
   if (!make) return undefined;
+  // one of another size (the machine has more slots since): its contents are in the block's data, made anew below
+  for (const e of here) e.remove();
   const e = block.dimension.spawnEntity(`nookworks:inv_${spec.size}`, { x: c.x, y: c.y - 0.025, z: c.z });
   e.nameTag = title(block.typeId);
   ents.set(k, e.id);
@@ -118,6 +122,8 @@ world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
   if (!spec) return;
   const player = ev.player;
   const h = ev.itemStack;
+  if (tapGuards.some((g) => g(ev, block))) return; // a tied load, or Rope tying it (features/tied_loads.js)
+  if (h?.typeId === "nookworks:wrench") return; // turned or taken up by the Wrench (features/wrench.js)
   if (player.isSneaking && spec.form) {
     ev.cancel = true;
     system.run(safe(() => spec.form(player, block), "inv form"));
@@ -130,7 +136,38 @@ world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
   }
   // otherwise the game opens the container; bring its contents up to date first
   spec.beforeOpen?.(block);
+  if (spec.afterClose) viewing.set(player.id, { player, dim: block.dimension, pos: block.location, spec, t: system.currentTick });
 });
+
+// ---- a container screen shut: Bedrock tells scripts nothing, so it is taken as the player turning their view again
+// (they can't while it is open) or being out of reach (GAPS.md); for a spec's afterClose (a lid's sound)
+const viewing = new Map(); // player id -> { player, dim, pos, spec, t, rot }
+system.runInterval(
+  safe(() => {
+    const now = system.currentTick;
+    for (const [id, v] of viewing) {
+      const p = v.player;
+      if (!p.isValid) {
+        viewing.delete(id);
+        continue;
+      }
+      const r = p.getRotation();
+      if (!v.rot) {
+        v.rot = r; // looked at once the screen has come up
+        continue;
+      }
+      const l = p.location;
+      const away = p.dimension.id !== v.dim.id || Math.hypot(l.x - v.pos.x - 0.5, l.y - v.pos.y, l.z - v.pos.z - 0.5) > 8;
+      const turned = Math.abs(r.x - v.rot.x) + Math.abs(r.y - v.rot.y) > 0.5;
+      if (!turned && !away && now - v.t < 20 * 120) continue;
+      viewing.delete(id);
+      if (!turned && !away) continue; // still for two minutes: given up
+      const b = blockAt(v.dim, v.pos);
+      if (b && invs.get(b.typeId) === v.spec) safe(v.spec.afterClose, "inv close")(b);
+    }
+  }, "inv close"),
+  4
+);
 
 // ---- hits break the block (a few for a machine, one in creative)
 const hits = new Map();
@@ -170,7 +207,12 @@ system.runInterval(
             if (s) dim.spawnItem(s, e.location);
           }
           e.remove();
+          continue;
         }
+        // two for one block (one made while the first was not loaded yet: a chunk coming back): they hold the same,
+        // so the one the block does not use goes without dropping anything, or what they hold would be there twice
+        const main = entityOf(b, false);
+        if (main && main.id !== e.id) e.remove();
       }
     }
   }, "inv tidy"),
